@@ -1,5 +1,6 @@
 #include "app_data.h"
 
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 
@@ -15,8 +16,43 @@ constexpr char kTag[] = "app_data";
 // Minimal JSON helpers (the payloads are flat enough for string scanning).
 // ---------------------------------------------------------------------------
 
+// Map a hex digit character to its value, or -1 if not a hex digit.
+static int hex_digit_value(char c)
+{
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+// Append the UTF-8 encoding of code point cp to out[len:], bounds-checked.
+// Returns the new length. (BMP only — surrogate pairs are not expected.)
+static size_t append_utf8(char *out, size_t len, size_t out_size, uint32_t cp)
+{
+    char buf[3];
+    size_t n;
+    if (cp < 0x80) {
+        buf[0] = static_cast<char>(cp);
+        n = 1;
+    } else if (cp < 0x800) {
+        buf[0] = static_cast<char>(0xC0u | (cp >> 6));
+        buf[1] = static_cast<char>(0x80u | (cp & 0x3F));
+        n = 2;
+    } else {
+        buf[0] = static_cast<char>(0xE0u | (cp >> 12));
+        buf[1] = static_cast<char>(0x80u | ((cp >> 6) & 0x3F));
+        buf[2] = static_cast<char>(0x80u | (cp & 0x3F));
+        n = 3;
+    }
+    for (size_t i = 0; i < n && len + 1 < out_size; ++i) {
+        out[len++] = buf[i];
+    }
+    return len;
+}
+
 // Copy the string value that follows "key": within [start, end) into out.
-// Handles \" escapes literally (drops the backslash); does not decode \uXXXX.
+// Handles \" escapes literally (drops the backslash) and decodes \uXXXX
+// escapes (BMP) to UTF-8 — Koffan sends e.g. "&" as \u0026.
 static bool extract_string_field(const char *start, const char *end, const char *key,
                                  char *out, size_t out_size)
 {
@@ -42,6 +78,26 @@ static bool extract_string_field(const char *start, const char *end, const char 
             char c = *p++;
             if (c == '\\' && p < end) {
                 c = *p++;
+                if (c == 'u') {
+                    // \uXXXX: decode a BMP code point to UTF-8. Only consume
+                    // the digits when all four are valid hex; otherwise fall
+                    // through and keep 'u' literally.
+                    uint32_t cp = 0;
+                    bool ok = true;
+                    for (int i = 0; i < 4; ++i) {
+                        const int v = (p + i < end) ? hex_digit_value(p[i]) : -1;
+                        if (v < 0) {
+                            ok = false;
+                            break;
+                        }
+                        cp = (cp << 4) | static_cast<uint32_t>(v);
+                    }
+                    if (ok) {
+                        p += 4;
+                        len = append_utf8(out, len, out_size, cp);
+                        continue;
+                    }
+                }
             }
             if (len + 1 < out_size) {
                 out[len++] = c;
