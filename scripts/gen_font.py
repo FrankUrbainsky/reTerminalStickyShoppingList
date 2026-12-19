@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Generate main/ui/font_data.h and main/ui/font_kern_data.h from
-fonts/Bitter.ttf.
+"""Generate main/ui/font_data.h and main/ui/font_kern_data.h from FONT_PATH.
 
-Rasterizes the Bitter slab-serif font into the compact bitmap format used by
-the firmware's font layer: each glyph stores its ink bounding box plus a
+Rasterizes the configured font (default: Noto Sans — Google's humanist sans,
+OFL 1.1) into the compact bitmap format used by the
+firmware's font layer: each glyph stores its ink bounding box plus a
 row-major array of per-pixel anti-aliased ink coverage. Also measures the
 font's kerning for every character-set pair — through the very same FreeType
 instance that rasterizes the glyphs, so the deltas match what shaping would
 apply — and writes the pair table to font_kern_data.h. Run this whenever you
-change fonts/Bitter.ttf or the SIZE/WEIGHT constants below:
+change the font file or the SIZE/WEIGHT constants below:
 
     python3 scripts/gen_font.py
 
@@ -20,14 +20,15 @@ import sys
 from PIL import Image, ImageDraw, ImageFont
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
-FONT_PATH = ROOT / "fonts" / "Bitter.ttf"
+FONT_PATH = ROOT / "fonts" / "NotoSans.ttf"
 OUT_PATH = ROOT / "main" / "ui" / "font_data.h"
 KERN_OUT_PATH = ROOT / "main" / "ui" / "font_kern_data.h"
 
 # Render size in pixels (em size). Larger = bigger glyphs, more flash usage.
 SIZE = 14
-# Variable-font weight axis value (Bitter: 200 Thin ... 900 ExtraBold).
-WEIGHT = 400
+# Variable-font weight axis value (Noto Sans: wght 100..900, default 400).
+# None = use the font's default instance as-is.
+WEIGHT = None
 # Headroom above the cell top so overshooting glyphs are never clipped.
 HEADROOM = 8
 
@@ -89,8 +90,12 @@ def measure_kerning(font, chars):
 
 
 def emit_kern_header(path, pairs):
+    if not pairs:
+        # A font without kerning would yield a zero-sized array, which breaks
+        # the sizeof-derived count in C++; store one never-matching sentinel.
+        pairs = [(0, 0, 0)]
     lines = [
-        "// Auto-generated from fonts/Bitter.ttf by scripts/gen_font.py.",
+        f"// Auto-generated from fonts/{FONT_PATH.name} by gen_font.py.",
         "// Do not edit; re-run the script instead.",
         "",
         "#pragma once",
@@ -120,11 +125,12 @@ def main():
         return 1
 
     font = ImageFont.truetype(str(FONT_PATH), SIZE)
-    try:
-        font.set_variation_by_axes([WEIGHT])
-    except OSError:
-        print(f"warning: could not set weight axis to {WEIGHT}; "
-              f"using default instance {font.getname()}")
+    if WEIGHT is not None:
+        try:
+            font.set_variation_by_axes([WEIGHT])
+        except OSError:
+            print(f"warning: could not set weight axis to {WEIGHT}; "
+                  f"using default instance {font.getname()}")
     ascent, descent = font.getmetrics()
     cell_top = HEADROOM  # y of the cell top in the scratch image
     baseline_y = cell_top + ascent
@@ -180,7 +186,7 @@ def main():
     emit_kern_header(KERN_OUT_PATH, kern_pairs)
 
     lines = [
-        "// Auto-generated from fonts/Bitter.ttf by scripts/gen_font.py.",
+        f"// Auto-generated from fonts/{FONT_PATH.name} by gen_font.py.",
         "// Do not edit; re-run the script instead.",
         "#pragma once",
         "",
