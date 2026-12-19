@@ -21,6 +21,16 @@ constexpr int kContentBottom = 750;
 // Vertical gap between two meal blocks (category heading + recipe lines).
 constexpr int kBlockGap = 24;
 
+// Vertical extents of the drawn entry blocks, recorded by the renderer and
+// read by meal_plan_hit_test. A tap can only arrive after the visible content
+// has been rendered, so the bands always describe what is on screen. The
+// data layer caps a meal-plan day at kCacheEntriesPerDay (6) entries, so 8
+// bands are ample.
+constexpr int kMaxEntryBands = 8;
+int s_entry_band_tops[kMaxEntryBands];
+int s_entry_band_bottoms[kMaxEntryBands];
+int s_entry_band_count = 0;
+
 // Uppercases ASCII letters and the Latin-1 umlauts so category labels read
 // like headings, matching the page title's style. ß has no upper-case form
 // in the embedded font, so it is left as-is.
@@ -57,6 +67,9 @@ void to_heading_case(const char *in, char *out, size_t out_size)
 void meal_plan_page_render(Canvas &canvas, const AppState &state)
 {
     canvas.clear(GrayLevel::White);
+    // The bands below describe exactly what gets drawn on this render; a tap
+    // on anything else (including a previous day's layout) misses.
+    s_entry_band_count = 0;
 
     // Title bar (book style: 480 x 800 portrait)
     canvas.draw_text(kMargin, kTitleY, "ESSENSPLAN", 3, GrayLevel::Black);
@@ -95,6 +108,10 @@ void meal_plan_page_render(Canvas &canvas, const AppState &state)
         for (int i = 0; i < state.meal_plan.entry_count &&
                       y < kContentBottom; ++i) {
             const MealPlanEntry &entry = state.meal_plan.entries[i];
+            const int band = s_entry_band_count;
+            if (band < kMaxEntryBands) {
+                s_entry_band_tops[band] = y;
+            }
             if (entry.category[0] != '\0') {
                 char heading[128];
                 to_heading_case(entry.category, heading, sizeof(heading));
@@ -107,13 +124,18 @@ void meal_plan_page_render(Canvas &canvas, const AppState &state)
                                              GrayLevel::Black);
             }
             y += kBlockGap;
+            if (band < kMaxEntryBands) {
+                s_entry_band_bottoms[band] = y;
+                ++s_entry_band_count;
+            }
         }
     }
 
 }
 
-MealPlanHit meal_plan_hit_test(int page_x, int page_y)
+MealPlanHit meal_plan_hit_test(int page_x, int page_y, int &entry_index)
 {
+    entry_index = -1;
     // Generous tap zones in the header band. The touch overlay's X axis runs
     // opposite to the physical page direction (mirrored mount — the same
     // effect made the original swipe mapping feel backwards): a tap on the
@@ -125,6 +147,16 @@ MealPlanHit meal_plan_hit_test(int page_x, int page_y)
             return MealPlanHit::PreviousDay;
         }
         return MealPlanHit::NextDay;
+    }
+    // Entry blocks: the bands recorded by the last render. A tap inside a
+    // block opens that entry's recipe (the app layer decides whether the
+    // entry actually has one).
+    for (int i = 0; i < s_entry_band_count; ++i) {
+        if (page_y >= s_entry_band_tops[i] &&
+            page_y < s_entry_band_bottoms[i]) {
+            entry_index = i;
+            return MealPlanHit::Entry;
+        }
     }
     return MealPlanHit::None;
 }

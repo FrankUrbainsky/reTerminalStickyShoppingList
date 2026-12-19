@@ -12,6 +12,8 @@ enum class AppEvent {
     ScrollList,        // row count via app_event_post_scroll/take_scroll
     PreviousDay,       // meal-plan day navigation (horizontal swipe)
     NextDay,
+    RecipePrevPage,    // recipe drill-down: swipe back (left / up)
+    RecipeNextPage,    // recipe drill-down: swipe forward (right / down)
     OrientationChanged,
     ClockMinuteTick,
     EnterDeepSleep,
@@ -22,6 +24,7 @@ enum class TouchSwipeMode {
     PageSwitch,  // vertical swipes are ignored (pages change via buttons)
     ListScroll,  // vertical swipe scrolls the shopping list
     DayNav,      // horizontal swipe steps the meal-plan day
+    RecipeNav,   // swipes step through the recipe drill-down pages
 };
 
 esp_err_t app_event_init();
@@ -41,6 +44,9 @@ int app_event_take_scroll();
 // net day shift. Pops day events from the queue head until a non-day event
 // appears, which is re-queued at the tail so ordering is preserved.
 int app_event_take_day_burst();
+// Same pattern as app_event_take_day_burst(), for the recipe drill-down's
+// page-turn swipes.
+int app_event_take_recipe_burst();
 bool app_event_wait(AppEvent &event, TickType_t timeout);
 void app_event_cancel_sleep();
 void app_event_complete(AppEvent event);

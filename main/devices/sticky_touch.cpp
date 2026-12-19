@@ -109,6 +109,10 @@ const char *event_name(AppEvent event)
         return "PreviousDay";
     case AppEvent::NextDay:
         return "NextDay";
+    case AppEvent::RecipePrevPage:
+        return "RecipePrevPage";
+    case AppEvent::RecipeNextPage:
+        return "RecipeNextPage";
     case AppEvent::OrientationChanged:
         return "OrientationChanged";
     case AppEvent::ClockMinuteTick:
@@ -176,6 +180,22 @@ void touch_task(void *)
                     if (!app_event_post_scroll(rows)) {
                         ESP_LOGW(kTag, "App event queue is full");
                     }
+                } else if (mode == TouchSwipeMode::RecipeNav) {
+                    // Recipe drill-down page turning. Empirically calibrated
+                    // on the device (user verified all directions 2026-12-19):
+                    // forward is delta_long < 0 — the same sign the shopping
+                    // list uses to reveal later items.
+                    const AppEvent event =
+                        delta_long < 0 ? AppEvent::RecipeNextPage
+                                        : AppEvent::RecipePrevPage;
+                    ESP_LOGI(kTag,
+                             "Recipe vertical swipe: (%u,%u) -> (%u,%u), "
+                             "event=%s",
+                             s_start_x, s_start_y, s_last_x, s_last_y,
+                             event_name(event));
+                    if (!app_event_post(event)) {
+                        ESP_LOGW(kTag, "App event queue is full");
+                    }
                 }
                 // In every other mode the vertical swipe is ignored on
                 // purpose: it must not switch pages/apps. Page changes go
@@ -190,6 +210,21 @@ void touch_task(void *)
                     delta_short > 0 ? AppEvent::NextDay : AppEvent::PreviousDay;
                 ESP_LOGI(kTag,
                          "Day swipe: (%u,%u) -> (%u,%u), event=%s",
+                         s_start_x, s_start_y, s_last_x, s_last_y,
+                         event_name(event));
+                if (!app_event_post(event)) {
+                    ESP_LOGW(kTag, "App event queue is full");
+                }
+            } else if (horizontal_swipe && mode == TouchSwipeMode::RecipeNav) {
+                // Recipe drill-down page turning: forward is delta_short > 0 —
+                // the same sign the meal plan's day navigation uses to advance
+                // a day (empirically calibrated on the device, 2026-12-19).
+                const AppEvent event =
+                    delta_short > 0 ? AppEvent::RecipeNextPage
+                                    : AppEvent::RecipePrevPage;
+                ESP_LOGI(kTag,
+                         "Recipe horizontal swipe: (%u,%u) -> (%u,%u), "
+                         "event=%s",
                          s_start_x, s_start_y, s_last_x, s_last_y,
                          event_name(event));
                 if (!app_event_post(event)) {

@@ -32,6 +32,7 @@ struct ShoppingListData {
 struct MealPlanEntry {
     char category[24];       // German label, e.g. "Abendessen"
     char recipe_name[96];    // empty for free-text entries
+    char recipe_id[40];      // Mealie UUID; empty for free-text entries
 };
 
 // The meal plan for the day currently shown, fetched from Mealie.
@@ -43,11 +44,32 @@ struct MealPlanData {
     esp_err_t error = ESP_ERR_INVALID_STATE;
 };
 
-// A recipe fetched from Mealie (drill-down).
+// A recipe fetched from Mealie (drill-down from MealPlan). The drill-down is
+// paginated: current_page 0 shows the ingredients (tap to check off), pages
+// 1..step_count show one recipe step per page.
 struct RecipeData {
+    static constexpr int kMaxIngredients = 32;
+    static constexpr int kMaxSteps = 16;
+
+    char id[40];  // Mealie UUID of the fetched recipe
     char name[128];
-    char ingredients[8][96];  // up to 8 ingredient lines
+
+    // Ingredient lines: Mealie's pre-formatted "display" strings, e.g.
+    // "2 Stück  Zucchini". The checked flags are local RAM state only —
+    // Mealie has no per-ingredient completion endpoint — and survive while
+    // the same recipe stays loaded.
+    char ingredients[kMaxIngredients][160];
+    bool ingredient_checked[kMaxIngredients] = {};
     int ingredient_count = 0;
+
+    // Steps: one page per step. title is the heading (Mealies "summary"
+    // field in practice, falling back to "title"), text is the body; embedded
+    // newlines are treated as word separators by the text wrapper.
+    char step_titles[kMaxSteps][64];
+    char step_texts[kMaxSteps][384];
+    int step_count = 0;
+    int current_page = 0;  // 0 = ingredients, 1..step_count = steps
+
     bool valid = false;
     esp_err_t error = ESP_ERR_INVALID_STATE;
 };
@@ -55,7 +77,6 @@ struct RecipeData {
 struct AppState {
     PageId current_page = PageId::ShoppingList;
     int meal_plan_day_offset = 0;  // 0 = today, -1 = yesterday, etc.
-    int selected_recipe_id = -1;   // When on Recipe page
     // Index of the first visible shopping-list row (touch swipe scrolling).
     int shopping_list_scroll = 0;
 

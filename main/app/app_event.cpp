@@ -129,6 +129,28 @@ int app_event_take_day_burst()
     return total;
 }
 
+int app_event_take_recipe_burst()
+{
+    if (s_event_queue == nullptr) {
+        return 0;
+    }
+    int total = 0;
+    AppEvent event;
+    while (xQueueReceive(s_event_queue, &event, 0) == pdTRUE) {
+        if (event == AppEvent::RecipeNextPage) {
+            total += 1;
+        } else if (event == AppEvent::RecipePrevPage) {
+            total -= 1;
+        } else {
+            // Not a recipe event: hand it back and stop, so its place in the
+            // queue relative to later events is preserved.
+            (void)xQueueSend(s_event_queue, &event, 0);
+            break;
+        }
+    }
+    return total;
+}
+
 bool app_event_wait(AppEvent &event, TickType_t timeout)
 {
     if (s_event_queue == nullptr || xQueueReceive(s_event_queue, &event, timeout) != pdTRUE) {

@@ -51,8 +51,9 @@ static size_t append_utf8(char *out, size_t len, size_t out_size, uint32_t cp)
 }
 
 // Copy the string value that follows "key": within [start, end) into out.
-// Handles \" escapes literally (drops the backslash) and decodes \uXXXX
-// escapes (BMP) to UTF-8 — Koffan sends e.g. "&" as \u0026.
+// Handles \" escapes literally (drops the backslash), decodes the JSON
+// control-character escapes \n \t \r to the real characters, and decodes
+// \uXXXX escapes (BMP) to UTF-8 — Koffan sends e.g. "&" as \u0026.
 static bool extract_string_field(const char *start, const char *end, const char *key,
                                  char *out, size_t out_size)
 {
@@ -97,7 +98,14 @@ static bool extract_string_field(const char *start, const char *end, const char 
                         len = append_utf8(out, len, out_size, cp);
                         continue;
                     }
+                } else if (c == 'n' || c == 't' || c == 'r') {
+                    // JSON control-character escapes: decode to the real
+                    // characters. The text wrapper treats anything <= 0x20 as
+                    // a word separator, so embedded newlines in recipe step
+                    // text simply flow as line breaks.
+                    c = c == 'n' ? '\n' : (c == 't' ? '\t' : '\r');
                 }
+                // Any other escape (\" \\ \/ \b \f) stays literal.
             }
             if (len + 1 < out_size) {
                 out[len++] = c;
@@ -516,10 +524,16 @@ bool cache_visit_meal_item(const char *start, const char *end)
     }
     char type[24] = {};
     char name[96] = {};
+    char recipe_id[40] = {};
     const bool has_type =
         extract_string_field(start, end, "entryType", type, sizeof(type));
     const bool has_name =
         extract_string_field(start, end, "name", name, sizeof(name));
+    // Top-level "recipeId" (null for free-text entries); the nested "recipe"
+    // object carries its own "id", which extract_string_field does not match.
+    const bool has_recipe_id =
+        extract_string_field(start, end, "recipeId", recipe_id,
+                             sizeof(recipe_id));
 
     CachedMealDay *day = cache_slot_for_date(date);
     if (day->entry_count >= kCacheEntriesPerDay) {
@@ -539,6 +553,7 @@ bool cache_visit_meal_item(const char *start, const char *end)
     MealPlanEntry &entry = day->entries[day->entry_count++];
     entry.category[0] = '\0';
     entry.recipe_name[0] = '\0';
+    entry.recipe_id[0] = '\0';
     if (has_type) {
         std::strncpy(entry.category, entry_type_german(type),
                      sizeof(entry.category) - 1);
@@ -547,6 +562,10 @@ bool cache_visit_meal_item(const char *start, const char *end)
     if (has_name) {
         std::strncpy(entry.recipe_name, name, sizeof(entry.recipe_name) - 1);
         entry.recipe_name[sizeof(entry.recipe_name) - 1] = '\0';
+    }
+    if (has_recipe_id) {
+        std::strncpy(entry.recipe_id, recipe_id, sizeof(entry.recipe_id) - 1);
+        entry.recipe_id[sizeof(entry.recipe_id) - 1] = '\0';
     }
     return true;
 }
@@ -693,42 +712,89 @@ void update_meal_plan(AppState &state, bool force_refresh)
              window_end);
 }
 
-void update_recipe(AppState &state)
+void update_recipe(AppState &state, const char *recipe_id)
 {
-    if (state.selected_recipe_id < 0) {
-        return;
+    if (recipe_id == nullptr || recipe_id[0] == '\0') {
+        return;  // nothing selected: keep the current recipe state
     }
-    char url[256];
-    snprintf(url, sizeof(url), "%s/api/recipes/%s",
-             MEALIE_BASE_URL_MACRO, "07385217-9ed1-4b08-83ce-d8639d6355e1");
-    // NOTE: The recipe id is a UUID, not an int. We store it as a string in
-    // AppState when navigating from the meal plan. For now, use a fixed id.
-
-    char body[4096] = {};
-    const esp_err_t result = http_get_json(url, MEALIE_TOKEN_MACRO, body, sizeof(body));
+    char url[128];
+    std::snprintf(url, sizeof(url), "%s/api/recipes/%s",
+                  MEALIE_BASE_URL_MACRO, recipe_id);
+    // Reuse the shared BSS response buffer: the main task's 32 KB stack must
+    // not host another large frame (see s_meal_body above).
+    const esp_err_t result = http_get_json(url, MEALIE_TOKEN_MACRO,
+                                           s_meal_body, sizeof(s_meal_body));
     state.recipe.valid = result == ESP_OK;
     state.recipe.error = result;
 
     if (result != ESP_OK) {
-        ESP_LOGW(kTag, "Recipe fetch failed: %s", esp_err_to_name(result));
+        ESP_LOGW(kTag, "Recipe %s fetch failed: %s", recipe_id,
+                 esp_err_to_name(result));
+        state.recipe.ingredient_count = 0;
+        state.recipe.step_count = 0;
         return;
     }
 
-    char name[128] = {};
-    if (extract_string_field(body, body + strlen(body), "name", name, sizeof(name))) {
-        std::strncpy(state.recipe.name, name, sizeof(state.recipe.name) - 1);
-        state.recipe.name[sizeof(state.recipe.name) - 1] = '\0';
-    }
-    // Extract ingredient "display" fields.
-    state.recipe.ingredient_count = 0;
-    const char *pos = body;
-    while ((pos = strstr(pos, "\"display\":\"")) != nullptr) {
-        pos += strlen("\"display\":\"");
-        if (state.recipe.ingredient_count < 8) {
-            snprintf(state.recipe.ingredients[state.recipe.ingredient_count],
-                     sizeof(state.recipe.ingredients[state.recipe.ingredient_count]),
-                     "%.*s", 95, pos);
-            ++state.recipe.ingredient_count;
+    const char *body = s_meal_body;
+    const char *end = body + std::strlen(body);
+    RecipeData &recipe = state.recipe;
+    std::snprintf(recipe.id, sizeof(recipe.id), "%s", recipe_id);
+    recipe.name[0] = '\0';
+    // The top-level "name" is the first "name" key in the document (Mealie
+    // serializes the recipe's own fields before the nested unit/food objects).
+    extract_string_field(body, end, "name", recipe.name, sizeof(recipe.name));
+
+    // Ingredients: walk recipeIngredient[] and take each item's pre-formatted
+    // "display" string ("2 Stück  Zucchini"), ready to render as-is.
+    recipe.ingredient_count = 0;
+    auto visit_ingredient = [&](const char *start, const char *item_end) {
+        if (recipe.ingredient_count >= RecipeData::kMaxIngredients) {
+            return false;
         }
-    }
+        const int index = recipe.ingredient_count;
+        char display[160];
+        display[0] = '\0';
+        extract_string_field(start, item_end, "display", display,
+                             sizeof(display));
+        if (display[0] == '\0') {
+            return true;  // no display string: skip the line
+        }
+        std::strncpy(recipe.ingredients[index], display,
+                     sizeof(recipe.ingredients[0]) - 1);
+        recipe.ingredients[index][sizeof(recipe.ingredients[0]) - 1] = '\0';
+        recipe.ingredient_checked[index] = false;
+        ++recipe.ingredient_count;
+        return true;
+    };
+    walk_json_array(body, "\"recipeIngredient\"", visit_ingredient);
+
+    // Steps: walk recipeInstructions[]. In practice "summary" carries the
+    // step heading ("Vorbereitung") while "title" is empty; keep either.
+    recipe.step_count = 0;
+    auto visit_step = [&](const char *start, const char *item_end) {
+        if (recipe.step_count >= RecipeData::kMaxSteps) {
+            return false;
+        }
+        const int index = recipe.step_count++;
+        char title[64] = {};
+        char summary[64] = {};
+        char text[384] = {};
+        extract_string_field(start, item_end, "title", title, sizeof(title));
+        extract_string_field(start, item_end, "summary", summary,
+                             sizeof(summary));
+        extract_string_field(start, item_end, "text", text, sizeof(text));
+        std::snprintf(recipe.step_titles[index],
+                      sizeof(recipe.step_titles[index]), "%s",
+                      summary[0] != '\0' ? summary : title);
+        std::strncpy(recipe.step_texts[index], text,
+                     sizeof(recipe.step_texts[index]) - 1);
+        recipe.step_texts[index][sizeof(recipe.step_texts[index]) - 1] = '\0';
+        return true;
+    };
+    walk_json_array(body, "\"recipeInstructions\"", visit_step);
+
+    // A freshly fetched recipe always starts at its ingredient page.
+    recipe.current_page = 0;
+    ESP_LOGI(kTag, "Recipe '%s': %d ingredients, %d steps", recipe.name,
+             recipe.ingredient_count, recipe.step_count);
 }

@@ -5,6 +5,7 @@
 #include "esp_log.h"
 #include "meal_plan_page.h"
 #include "page.h"
+#include "recipe_page.h"
 #include "shopping_list_page.h"
 #include "sticky_display.h"
 
@@ -81,14 +82,17 @@ void fetch_current_page_data(AppState &state, bool force_refresh = false)
 {
     // Match the touch swipe behaviour to the current page: the shopping
     // list scrolls on vertical swipes, the meal plan steps days on
-    // horizontal swipes. Vertical swipes never switch pages/apps — that is
+    // horizontal swipes, the recipe drill-down pages through on swipes in
+    // either direction. Vertical swipes never switch pages/apps — that is
     // the physical Up/Down buttons' job alone.
     app_event_set_swipe_mode(
         state.current_page == PageId::ShoppingList
             ? TouchSwipeMode::ListScroll
             : (state.current_page == PageId::MealPlan
                    ? TouchSwipeMode::DayNav
-                   : TouchSwipeMode::PageSwitch));
+                   : (state.current_page == PageId::Recipe
+                          ? TouchSwipeMode::RecipeNav
+                          : TouchSwipeMode::PageSwitch)));
     switch (state.current_page) {
     case PageId::ShoppingList:
         update_shopping_list(state);
@@ -98,7 +102,11 @@ void fetch_current_page_data(AppState &state, bool force_refresh = false)
         update_meal_plan(state, force_refresh);
         break;
     case PageId::Recipe:
-        update_recipe(state);
+        // Only reachable with the drill-down open (the OK button while a
+        // recipe is loaded; the Up/Down cycle never selects Recipe): fetch
+        // the recipe anew. An empty id leaves the state untouched.
+        update_recipe(state,
+                      state.recipe.id[0] != '\0' ? state.recipe.id : nullptr);
         break;
     case PageId::AiVoice:
         break;  // Voice view is on hold.
@@ -161,7 +169,27 @@ esp_err_t handle_tap(Canvas &canvas, AppState &state, int page_x, int page_y)
         return refresh_current_page(state);
     }
     case PageId::MealPlan: {
-        const MealPlanHit hit = meal_plan_hit_test(page_x, page_y);
+        int entry_index = -1;
+        const MealPlanHit hit = meal_plan_hit_test(page_x, page_y, entry_index);
+        if (hit == MealPlanHit::Entry) {
+            // Drill into the tapped recipe. Free-text entries carry no
+            // recipe id: nothing to open, the tap is ignored.
+            if (entry_index < 0 ||
+                entry_index >= state.meal_plan.entry_count ||
+                state.meal_plan.entries[entry_index].recipe_id[0] == '\0') {
+                return ESP_OK;
+            }
+            const MealPlanEntry &entry = state.meal_plan.entries[entry_index];
+            ESP_LOGI(kTag, "Drilling into recipe '%s' (%s)", entry.recipe_name,
+                     entry.recipe_id);
+            update_recipe(state, entry.recipe_id);
+            state.current_page = PageId::Recipe;
+            // Swipes now page through the drill-down. The tap path bypasses
+            // fetch_current_page_data, so set the touch mode directly.
+            app_event_set_swipe_mode(TouchSwipeMode::RecipeNav);
+            render_current_page(canvas, state);
+            return refresh_current_page(state);
+        }
         if (hit == MealPlanHit::None) {
             return ESP_OK;
         }
@@ -172,7 +200,20 @@ esp_err_t handle_tap(Canvas &canvas, AppState &state, int page_x, int page_y)
         render_current_page(canvas, state);
         return refresh_current_page(state);
     }
-    case PageId::Recipe:
+    case PageId::Recipe: {
+        // Ingredient check-off on the drill-down's first page; taps on the
+        // header or a step page are ignored.
+        const int index = recipe_ingredient_index_at(state, page_y);
+        if (index < 0) {
+            return ESP_OK;
+        }
+        bool &checked = state.recipe.ingredient_checked[index];
+        checked = !checked;
+        ESP_LOGI(kTag, "Ingredient %d '%s' checked=%d", index,
+                 state.recipe.ingredients[index], static_cast<int>(checked));
+        render_current_page(canvas, state);
+        return refresh_current_page(state);
+    }
     case PageId::AiVoice:
         break;  // no tap actions yet
     }
@@ -243,6 +284,32 @@ esp_err_t handle_app_event(Canvas &canvas,
         ESP_LOGI(kTag, "Meal plan day now '%s' (burst %+d)",
                  state.meal_plan.date, total);
         update_meal_plan(state);
+        render_current_page(canvas, state);
+        return refresh_current_page(state);
+    }
+    case AppEvent::RecipePrevPage:
+    case AppEvent::RecipeNextPage: {
+        if (state.current_page != PageId::Recipe) {
+            return ESP_OK;  // stale event from a previous page
+        }
+        // Collapse a burst of rapid swipes into a single net page shift,
+        // exactly like the meal-plan day navigation above.
+        int total = event == AppEvent::RecipeNextPage ? 1 : -1;
+        total += app_event_take_recipe_burst();
+        // Drill-down pages run 0 (ingredients) .. step_count (last step).
+        const int last_page = state.recipe.step_count;
+        int page = state.recipe.current_page + total;
+        if (page < 0) {
+            page = 0;
+        }
+        if (page > last_page) {
+            page = last_page;
+        }
+        if (page == state.recipe.current_page) {
+            return ESP_OK;  // already at an end; nothing changed
+        }
+        state.recipe.current_page = page;
+        ESP_LOGI(kTag, "Recipe page %d/%d", page, last_page);
         render_current_page(canvas, state);
         return refresh_current_page(state);
     }

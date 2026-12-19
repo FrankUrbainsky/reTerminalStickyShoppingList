@@ -17,7 +17,10 @@ void shopping_list_sort_unchecked_first(AppState &state);
 // day. Day navigation passes force_refresh=false (cache hits serve instantly);
 // the OK button passes true to fetch genuinely fresh data.
 void update_meal_plan(AppState &state, bool force_refresh = false);
-void update_recipe(AppState &state);
+// Fetches the recipe with the given Mealie UUID and fills state.recipe,
+// resetting the drill-down to its first page (ingredients). A nullptr or
+// empty id leaves the state untouched.
+void update_recipe(AppState &state, const char *recipe_id);
 
 // Toggles the completion flag of a Koffan item (POST /items/{id}/toggle).
 esp_err_t koffan_toggle_item(int item_id);
