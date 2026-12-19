@@ -23,6 +23,21 @@ GrayLevel aa_level(GrayLevel base, uint8_t coverage)
     return static_cast<GrayLevel>(level > 3 ? 3 : level);
 }
 
+// Pen advance for the step from one code point to the next, in screen px:
+// glyph advance plus uniform spacing, plus the font's kerning for the pair.
+// `left` is the code point being stepped from; pass 0 for the first code
+// point of a run (code point 0 never occurs in decoded text, so it is a
+// safe "no pair" sentinel). Every advance computation in this file funnels
+// through here, so measurement and drawing cannot diverge.
+int pen_step(uint32_t left, uint32_t right, int scale)
+{
+    int step = static_cast<int>(font_get_glyph(right).advance) + kFontSpacing;
+    if (left != 0) {
+        step += font_pair_kerning(left, right);
+    }
+    return step * scale;
+}
+
 }  // namespace
 
 Canvas::Canvas(uint16_t width, uint16_t height, uint8_t *buffer, size_t buffer_size)
@@ -121,6 +136,7 @@ void Canvas::draw_text_span(int x, int y, const char *begin, const char *end,
 
     int cursor_x = x;
     const char *p = begin;
+    uint32_t prev_codepoint = 0;
     while (p < end) {
         const uint32_t codepoint = font_decode_utf8(p);
         const FontGlyph &glyph = font_get_glyph(codepoint);
@@ -137,7 +153,8 @@ void Canvas::draw_text_span(int x, int y, const char *begin, const char *end,
                           aa_level(color, coverage));
             }
         }
-        cursor_x += (static_cast<int>(glyph.advance) + kFontSpacing) * scale;
+        cursor_x += pen_step(prev_codepoint, codepoint, scale);
+        prev_codepoint = codepoint;
     }
 }
 
@@ -156,11 +173,11 @@ int Canvas::text_width(const char *text, uint8_t scale) const
     }
     int width = 0;
     const char *p = text;
+    uint32_t prev_codepoint = 0;
     while (*p != '\0') {
         const uint32_t codepoint = font_decode_utf8(p);
-        const FontGlyph &glyph = font_get_glyph(codepoint);
-        width += (static_cast<int>(glyph.advance) + kFontSpacing) *
-                 static_cast<int>(scale);
+        width += pen_step(prev_codepoint, codepoint, static_cast<int>(scale));
+        prev_codepoint = codepoint;
     }
     return width;
 }
@@ -200,12 +217,13 @@ int Canvas::draw_text_wrapped(int x, int y, int max_width, const char *text,
         const char *word_start = p;
         const char *word_end = p;
         int word_width = 0;
+        uint32_t prev_codepoint = 0;
         while (*p != '\0' && static_cast<unsigned char>(*p) > 0x20U) {
             const char *next = p;
             const uint32_t codepoint = font_decode_utf8(next);
             p = next;
-            const FontGlyph &glyph = font_get_glyph(codepoint);
-            word_width += (static_cast<int>(glyph.advance) + kFontSpacing) * s;
+            word_width += pen_step(prev_codepoint, codepoint, s);
+            prev_codepoint = codepoint;
             word_end = next;
         }
 
@@ -230,19 +248,20 @@ int Canvas::draw_text_wrapped(int x, int y, int max_width, const char *text,
             const char *chunk_start = word_start;
             int chunk_width = 0;
             const char *q = word_start;
+            uint32_t prev_codepoint = 0;
             while (q < word_end) {
                 const char *next = q;
                 const uint32_t codepoint = font_decode_utf8(next);
-                const FontGlyph &glyph = font_get_glyph(codepoint);
-                const int glyph_width =
-                    (static_cast<int>(glyph.advance) + kFontSpacing) * s;
+                const int glyph_width = pen_step(prev_codepoint, codepoint, s);
                 if (chunk_width + glyph_width > max_width && q > chunk_start) {
                     draw_text_span(x, y, chunk_start, q, scale, color);
                     y += line_pitch;
                     chunk_start = q;
                     chunk_width = 0;
+                    prev_codepoint = 0;  // fresh line: first glyph has no pair
                 }
                 chunk_width += glyph_width;
+                prev_codepoint = codepoint;
                 q = next;
             }
             if (q > chunk_start) {

@@ -3,6 +3,7 @@
 #include <cstddef>
 
 #include "font_data.h"
+#include "font_kern_data.h"
 
 namespace {
 
@@ -51,6 +52,29 @@ const FontGlyph &font_get_glyph(uint32_t codepoint)
     // Unknown code points (including malformed UTF-8) render as '?'.
     glyph = find_glyph('?');
     return glyph != nullptr ? *glyph : kBlankGlyph;
+}
+
+int font_pair_kerning(uint32_t left, uint32_t right)
+{
+    // Binary search over the (left, right)-sorted generated table:
+    // log2(kKernPairCount) compares per glyph step — negligible next to
+    // the per-pixel fill work the renderer does for each glyph.
+    size_t lo = 0;
+    size_t hi = kKernPairCount;
+    while (lo < hi) {
+        const size_t mid = lo + (hi - lo) / 2;
+        const KernPair &pair = kKernPairs[mid];
+        if (pair.left < left || (pair.left == left && pair.right < right)) {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if (lo < kKernPairCount && kKernPairs[lo].left == left &&
+        kKernPairs[lo].right == right) {
+        return kKernPairs[lo].delta;
+    }
+    return 0;
 }
 
 uint32_t font_decode_utf8(const char *&p)

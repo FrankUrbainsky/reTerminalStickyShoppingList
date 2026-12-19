@@ -15,6 +15,15 @@ struct FontGlyph {
     const uint8_t *rows;
 };
 
+// One kerning pair: the pen adjustment between two adjacent code points, in
+// font pixels at the generated render size (the same units as
+// FontGlyph::advance). Negative tightens, positive loosens.
+struct KernPair {
+    uint32_t left;
+    uint32_t right;
+    int8_t delta;
+};
+
 // Extra blank pixels inserted between glyphs, in addition to the font's
 // own advance. Scaled along with the glyph.
 constexpr uint8_t kFontSpacing = 1;
@@ -33,6 +42,13 @@ const FontMetrics &font_metrics();
 // Returns the glyph for a Unicode code point. Code points without a glyph
 // (including malformed UTF-8) map to the '?' glyph.
 const FontGlyph &font_get_glyph(uint32_t codepoint);
+
+// Pen adjustment (font pixels at the render size) between the adjacent code
+// points `left` and `right`; 0 when the font carries no kerning for the
+// pair or a code point lies outside the generated charset. Kerning applies
+// within a run of text only — the word wrapper never kerns across a word
+// boundary, where the space is arithmetic.
+int font_pair_kerning(uint32_t left, uint32_t right);
 
 // Decodes the next UTF-8 sequence in the NUL-terminated string at *p,
 // advances *p past it, and returns the code point. Invalid or truncated

@@ -1,10 +1,14 @@
 #!/usr/bin/env python3
-"""Generate main/ui/font_data.h from fonts/Bitter.ttf.
+"""Generate main/ui/font_data.h and main/ui/font_kern_data.h from
+fonts/Bitter.ttf.
 
 Rasterizes the Bitter slab-serif font into the compact bitmap format used by
 the firmware's font layer: each glyph stores its ink bounding box plus a
-row-major array of per-pixel anti-aliased ink coverage. Run this whenever
-you change fonts/Bitter.ttf or the SIZE/WEIGHT constants below:
+row-major array of per-pixel anti-aliased ink coverage. Also measures the
+font's kerning for every character-set pair — through the very same FreeType
+instance that rasterizes the glyphs, so the deltas match what shaping would
+apply — and writes the pair table to font_kern_data.h. Run this whenever you
+change fonts/Bitter.ttf or the SIZE/WEIGHT constants below:
 
     python3 scripts/gen_font.py
 
@@ -18,6 +22,7 @@ from PIL import Image, ImageDraw, ImageFont
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 FONT_PATH = ROOT / "fonts" / "Bitter.ttf"
 OUT_PATH = ROOT / "main" / "ui" / "font_data.h"
+KERN_OUT_PATH = ROOT / "main" / "ui" / "font_kern_data.h"
 
 # Render size in pixels (em size). Larger = bigger glyphs, more flash usage.
 SIZE = 14
@@ -59,6 +64,54 @@ def thresholded_bbox(img, threshold=32):
     glyph placement is not shifted by the anti-aliasing halo.
     """
     return img.point(lambda v: 255 if v >= threshold else 0).getbbox()
+
+
+def measure_kerning(font, chars):
+    """Measure the font's kerning for every ordered code-point pair.
+
+    Uses the same FreeType instance (and weight axis) that rasterizes the
+    glyphs, so the deltas are exactly what shaping applies: the adjustment
+    between adjacent glyphs a and b is getlength(a+b) - getlength(a) -
+    getlength(b), rounded to whole pixels — the same integer convention as
+    the glyph advances. Returns [(left, right, delta), ...] sorted by
+    (left, right); zero-delta pairs are dropped.
+    """
+    singles = {cp: font.getlength(chr(cp)) for cp in chars}
+    pairs = []
+    for a in chars:
+        for b in chars:
+            delta = round(font.getlength(chr(a) + chr(b)) -
+                          singles[a] - singles[b])
+            if delta:
+                pairs.append((a, b, delta))
+    pairs.sort()
+    return pairs
+
+
+def emit_kern_header(path, pairs):
+    lines = [
+        "// Auto-generated from fonts/Bitter.ttf by scripts/gen_font.py.",
+        "// Do not edit; re-run the script instead.",
+        "",
+        "#pragma once",
+        "",
+        '#include "font.h"',
+        "",
+        "// Kerning pairs sorted by (left, right); binary-searched by",
+        "// font_pair_kerning() in font.cpp. `delta` is the pen adjustment in",
+        "// font pixels at the render size — the same units as the glyph",
+        "// advances. Only pairs within the generated charset are stored.",
+        "static constexpr KernPair kKernPairs[] = {",
+        "    // left    right   delta",
+    ]
+    for left, right, delta in pairs:
+        lines.append(f"    {{0x{left:04X}, 0x{right:04X}, {delta}}},")
+    lines.append("};")
+    lines.append("")
+    lines.append("constexpr size_t kKernPairCount =")
+    lines.append("    sizeof(kKernPairs) / sizeof(kKernPairs[0]);")
+    lines.append("")
+    path.write_text("\n".join(lines))
 
 
 def main():
@@ -123,6 +176,9 @@ def main():
         print(f"warning: font lacks glyphs for: "
               f"{' '.join(f'U+{cp:04X}' for cp in missing)}")
 
+    kern_pairs = measure_kerning(font, sorted(set(CHARS)))
+    emit_kern_header(KERN_OUT_PATH, kern_pairs)
+
     lines = [
         "// Auto-generated from fonts/Bitter.ttf by scripts/gen_font.py.",
         "// Do not edit; re-run the script instead.",
@@ -168,6 +224,10 @@ def main():
     print(f"Wrote {OUT_PATH}: {len(glyphs)} glyphs ({inked} with ink), "
           f"{len(all_rows)} coverage bytes, cell={ascent + descent}px "
           f"(ascent {ascent}, descent {descent})")
+    tight = sum(1 for _, _, d in kern_pairs if d < 0)
+    loose = sum(1 for _, _, d in kern_pairs if d > 0)
+    print(f"Wrote {KERN_OUT_PATH}: {len(kern_pairs)} kern pairs "
+          f"({tight} tightening, {loose} loosening)")
     return 0
 
 
