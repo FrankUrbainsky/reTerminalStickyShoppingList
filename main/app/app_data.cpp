@@ -1,0 +1,678 @@
+#include "app_data.h"
+
+#include <cstdio>
+#include <cstring>
+
+#include "config.h"
+#include "esp_log.h"
+#include "net_client.h"
+
+namespace {
+
+constexpr char kTag[] = "app_data";
+
+// ---------------------------------------------------------------------------
+// Minimal JSON helpers (the payloads are flat enough for string scanning).
+// ---------------------------------------------------------------------------
+
+// Copy the string value that follows "key": within [start, end) into out.
+// Handles \" escapes literally (drops the backslash); does not decode \uXXXX.
+static bool extract_string_field(const char *start, const char *end, const char *key,
+                                 char *out, size_t out_size)
+{
+    char pattern[64];
+    std::snprintf(pattern, sizeof(pattern), "\"%s\"", key);
+    const size_t plen = strlen(pattern);
+    for (const char *p = start; p != nullptr && p + plen <= end;) {
+        p = strstr(p, pattern);
+        if (p == nullptr || p + plen > end) {
+            return false;
+        }
+        p += plen;
+        while (p < end && (*p == ' ' || *p == '\t' || *p == ':')) {
+            ++p;
+        }
+        if (p >= end || *p != '"') {
+            // Value is not a string (null/number); keep looking.
+            continue;
+        }
+        ++p;
+        size_t len = 0;
+        while (p < end && *p != '"') {
+            char c = *p++;
+            if (c == '\\' && p < end) {
+                c = *p++;
+            }
+            if (len + 1 < out_size) {
+                out[len++] = c;
+            }
+        }
+        out[len] = '\0';
+        return true;
+    }
+    return false;
+}
+
+// Copy the integer value that follows "key": within [start, end).
+static bool extract_int_field(const char *start, const char *end, const char *key,
+                              long &out)
+{
+    char pattern[64];
+    std::snprintf(pattern, sizeof(pattern), "\"%s\":", key);
+    const size_t plen = strlen(pattern);
+    for (const char *p = start; p != nullptr && p + plen <= end;) {
+        p = strstr(p, pattern);
+        if (p == nullptr || p + plen > end) {
+            return false;
+        }
+        p += plen;
+        while (p < end && (*p == ' ' || *p == '\t')) {
+            ++p;
+        }
+        if (p >= end) {
+            return false;
+        }
+        char *stop = nullptr;
+        const long value = std::strtol(p, &stop, 10);
+        if (stop != p) {
+            out = value;
+            return true;
+        }
+        // Value is not a number (null/string); keep looking.
+        p = stop != nullptr ? stop : p + 1;
+    }
+    return false;
+}
+
+// Walk a top-level JSON array of flat objects and call visit() for each
+// object body. array_start points just past the opening '['. Returns the
+// number of objects visited; returning false from visit() stops the walk.
+template <typename Visitor>
+static int walk_json_array_at(const char *array_start, Visitor visit)
+{
+    int count = 0;
+    const char *p = array_start;
+    while (true) {
+        while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r' || *p == ',') {
+            ++p;
+        }
+        if (*p == '\0' || *p == ']') {
+            break;
+        }
+        if (*p != '{') {
+            ++p;
+            continue;
+        }
+        // Find the end of this object via brace-depth counting.
+        int depth = 0;
+        const char *q = p;
+        while (*q != '\0') {
+            if (*q == '{') {
+                ++depth;
+            } else if (*q == '}') {
+                if (--depth == 0) {
+                    break;
+                }
+            }
+            ++q;
+        }
+        if (*q != '}') {
+            break;  // truncated JSON
+        }
+        if (!visit(p, q)) {
+            break;  // visitor asked to stop
+        }
+        ++count;
+        p = q + 1;
+    }
+    return count;
+}
+
+// Walk a top-level JSON array of flat objects ({"..":[{...},{...}]}) and call
+// visit() for each object body.
+template <typename Visitor>
+static int walk_json_array(const char *json, const char *key, Visitor visit)
+{
+    const char *array_key = strstr(json, key);
+    if (array_key == nullptr) {
+        return 0;
+    }
+    array_key = strchr(array_key + strlen(key), '[');
+    if (array_key == nullptr) {
+        return 0;
+    }
+    return walk_json_array_at(array_key + 1, visit);
+}
+
+// ---------------------------------------------------------------------------
+// Date helpers (civil calendar, no libc timezone involvement).
+// ---------------------------------------------------------------------------
+
+// Days since 1970-01-01 (Howard Hinnant's civil calendar algorithms).
+static long days_from_civil(int y, int m, int d)
+{
+    y -= m <= 2;
+    const long era = (y >= 0 ? y : y - 399) / 400;
+    const unsigned yoe = static_cast<unsigned>(y - era * 400);
+    const unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    const unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    return era * 146097 + static_cast<long>(doe) - 719468;
+}
+
+static void civil_from_days(long z, int &y, int &m, int &d)
+{
+    z += 719468;
+    const long era = (z >= 0 ? z : z - 146096) / 146097;
+    const unsigned doe = static_cast<unsigned>(z - era * 146097);
+    const unsigned yoe =
+        (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    const long yy = static_cast<long>(yoe) + era * 400;
+    const unsigned doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    const unsigned mp = (5 * doy + 2) / 153;
+    d = static_cast<int>(doy - (153 * mp + 2) / 5 + 1);
+    m = static_cast<int>(mp + (mp < 10 ? 3 : -9));
+    y = static_cast<int>(yy + (m <= 2));
+}
+
+static bool parse_iso_date(const char *s, int &y, int &m, int &d)
+{
+    if (s == nullptr || strlen(s) < 10) {
+        return false;
+    }
+    int yy = 0;
+    int mm = 0;
+    int dd = 0;
+    if (std::sscanf(s, "%4d-%2d-%2d", &yy, &mm, &dd) != 3) {
+        return false;
+    }
+    if (mm < 1 || mm > 12 || dd < 1 || dd > 31) {
+        return false;
+    }
+    y = yy;
+    m = mm;
+    d = dd;
+    return true;
+}
+
+static const char *weekday_full_name(long days)
+{
+    // 1970-01-01 was a Thursday; Monday = 0.
+    static const char *kNames[] = {"Montag", "Dienstag", "Mittwoch",
+                                   "Donnerstag", "Freitag", "Samstag",
+                                   "Sonntag"};
+    long idx = (days + 3) % 7;
+    if (idx < 0) {
+        idx += 7;
+    }
+    return kNames[idx];
+}
+
+}  // namespace
+
+void shift_iso_date(char *date, int delta)
+{
+    if (date == nullptr || delta == 0) {
+        return;
+    }
+    int y = 0;
+    int m = 0;
+    int d = 0;
+    if (!parse_iso_date(date, y, m, d)) {
+        return;
+    }
+    civil_from_days(days_from_civil(y, m, d) + delta, y, m, d);
+    std::snprintf(date, 11, "%04d-%02d-%02d", y, m, d);
+}
+
+void format_date_german(const char *iso_date, char *out, size_t out_size)
+{
+    int y = 0;
+    int m = 0;
+    int d = 0;
+    if (!parse_iso_date(iso_date, y, m, d)) {
+        std::snprintf(out, out_size, "%s", iso_date != nullptr ? iso_date : "");
+        return;
+    }
+    // German short style: "Freitag, 18.12." — full weekday, no year.
+    std::snprintf(out, out_size, "%s, %02d.%02d",
+                  weekday_full_name(days_from_civil(y, m, d)), d, m);
+}
+
+// ---------------------------------------------------------------------------
+// Koffan
+// ---------------------------------------------------------------------------
+
+void update_shopping_list(AppState &state)
+{
+    char body[16384] = {};
+    const esp_err_t result = http_get_json(KOFFAN_BASE_URL_MACRO "/api/v1/sections/1/items",
+                                           KOFFAN_TOKEN_MACRO, body, sizeof(body));
+    state.shopping_list.valid = result == ESP_OK;
+    state.shopping_list.error = result;
+
+    if (result != ESP_OK) {
+        ESP_LOGW(kTag, "Shopping list fetch failed: %s", esp_err_to_name(result));
+        state.shopping_list.count = 0;
+        return;
+    }
+
+    // The body is {"items":[{...},{...}]} with flat item objects; walk them
+    // object by object and pull out each item's id, name and completed flag.
+    auto visit = [&](const char *start, const char *end) {
+        if (state.shopping_list.count >= 128) {
+            return false;
+        }
+        ShoppingItem &item = state.shopping_list.items[state.shopping_list.count];
+        std::snprintf(item.name, sizeof(item.name), "%s", "");
+        item.completed = false;
+        item.quantity = 0;
+        long id = 0;
+        if (extract_int_field(start, end, "id", id)) {
+            item.id = static_cast<int>(id);
+        } else {
+            item.id = 0;
+        }
+        char name[128];
+        if (extract_string_field(start, end, "name", name, sizeof(name))) {
+            std::strncpy(item.name, name, sizeof(item.name) - 1);
+            item.name[sizeof(item.name) - 1] = '\0';
+        }
+        // "completed":true|false — a boolean, scanned as a bare token.
+        for (const char *s = start; s < end;) {
+            const char *c = strstr(s, "\"completed\":");
+            if (c == nullptr || c >= end) {
+                break;
+            }
+            item.completed = (strncmp(c + 12, "true", 4) == 0);
+            break;
+        }
+        ++state.shopping_list.count;
+        return true;
+    };
+    // visit() below uses state.shopping_list.count as its write cursor into
+    // items[]; without this reset the cursor carries over from the previous
+    // fetch and the count oscillates (69 -> 59 -> 69 ...), duplicating the
+    // first server items on alternate reloads.
+    state.shopping_list.count = 0;
+    const int count = walk_json_array(body, "\"items\"", visit);
+    state.shopping_list.count = count;
+    shopping_list_sort_unchecked_first(state);
+    ESP_LOGI(kTag, "Shopping list: %d items", count);
+}
+
+void shopping_list_sort_unchecked_first(AppState &state)
+{
+    // Stable partition into unticked-first / completed-after, preserving the
+    // relative order within each group. No allocation: a single swap pass.
+    ShoppingItem *items = state.shopping_list.items;
+    const int count = state.shopping_list.count;
+    int write = 0;
+    for (int read = 0; read < count; ++read) {
+        if (!items[read].completed) {
+            if (write != read) {
+                const ShoppingItem tmp = items[read];
+                items[read] = items[write];
+                items[write] = tmp;
+            }
+            ++write;
+        }
+    }
+}
+
+esp_err_t koffan_toggle_item(int item_id)
+{
+    if (item_id <= 0) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    char url[192];
+    std::snprintf(url, sizeof(url), "%s/api/v1/items/%d/toggle",
+                  KOFFAN_BASE_URL_MACRO, item_id);
+    HttpResult result = {};
+    const esp_err_t err = http_post(url, KOFFAN_TOKEN_MACRO, nullptr, &result);
+    if (result.body != nullptr) {
+        free(result.body);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(kTag, "Toggle item %d failed: %s", item_id, esp_err_to_name(err));
+    }
+    return err;
+}
+
+// ---------------------------------------------------------------------------
+// Mealie
+// ---------------------------------------------------------------------------
+
+static const char *entry_type_german(const char *type)
+{
+    if (type == nullptr) {
+        return "";
+    }
+    if (strcmp(type, "breakfast") == 0) {
+        return "Frühstück";
+    }
+    if (strcmp(type, "lunch") == 0) {
+        return "Mittagessen";
+    }
+    if (strcmp(type, "dinner") == 0) {
+        return "Abendessen";
+    }
+    if (strcmp(type, "snack") == 0) {
+        return "Snack";
+    }
+    return type;  // unknown types pass through unchanged
+}
+
+// ---------------------------------------------------------------------------
+// Meal-plan day cache
+// ---------------------------------------------------------------------------
+// Day navigation used to hit the network on every swipe. Mealie's range query
+// (?start_date=&end_date=) answers a whole window in one paginated request,
+// so we keep the last kCacheMaxDays distinct days in RAM and serve swipes from
+// memory. Stepping outside the cache costs one window fetch, which then caches
+// the days around the newly shown one as well. The cache is RAM-only: it
+// refills on boot, and the OK button (RefreshPage) forces a fresh fetch.
+
+namespace {
+
+constexpr int kCacheMaxDays = 31;     // distinct days kept (~4 weeks of slack)
+constexpr int kCacheWindowBack = 7;  // days fetched before the shown day
+constexpr int kCacheWindowFwd = 7;   // days fetched after the shown day
+constexpr int kCacheEntriesPerDay = 6;
+
+struct CachedMealDay {
+    char date[16];  // "2026-12-18"
+    MealPlanEntry entries[kCacheEntriesPerDay];
+    int entry_count = 0;
+};
+
+CachedMealDay s_day_cache[kCacheMaxDays];
+int s_day_cache_count = 0;
+
+// Shared response buffer for meal-plan fetches. The main task only has 32 KB
+// of stack: two nested 16 KB stack buffers (update_meal_plan + window fetch)
+// overflowed it, so the buffer lives in BSS and is reused by every fetch.
+// 40 KB holds a full page of 50 meal entries (Mealie caps per_page at 50).
+constexpr size_t kMealBodySize = 40960;
+char s_meal_body[kMealBodySize];
+
+// Absolute day distance between two ISO dates; 0 when either side fails to
+// parse (eviction then drops an arbitrary day, fine for junk input).
+long iso_date_distance_days(const char *a, const char *b)
+{
+    int ay = 0, am = 0, ad = 0;
+    int by = 0, bm = 0, bd = 0;
+    if (!parse_iso_date(a, ay, am, ad) || !parse_iso_date(b, by, bm, bd)) {
+        return 0;
+    }
+    const long diff = days_from_civil(ay, am, ad) - days_from_civil(by, bm, bd);
+    return diff < 0 ? -diff : diff;
+}
+
+// Returns the cache slot for `date`, creating one when missing. When the cache
+// is full, the day farthest from `date` is evicted, so the cache stays centred
+// on wherever the user is browsing.
+CachedMealDay *cache_slot_for_date(const char *date)
+{
+    for (int i = 0; i < s_day_cache_count; ++i) {
+        if (strcmp(s_day_cache[i].date, date) == 0) {
+            return &s_day_cache[i];
+        }
+    }
+    CachedMealDay *slot = nullptr;
+    if (s_day_cache_count < kCacheMaxDays) {
+        slot = &s_day_cache[s_day_cache_count++];
+    } else {
+        int victim = 0;
+        long farthest = -1;
+        for (int i = 0; i < kCacheMaxDays; ++i) {
+            const long dist = iso_date_distance_days(s_day_cache[i].date, date);
+            if (dist > farthest) {
+                farthest = dist;
+                victim = i;
+            }
+        }
+        slot = &s_day_cache[victim];
+    }
+    slot->entry_count = 0;
+    std::snprintf(slot->date, sizeof(slot->date), "%s", date);
+    return slot;
+}
+
+const CachedMealDay *cache_find_date(const char *date)
+{
+    if (date == nullptr || date[0] == '\0') {
+        return nullptr;
+    }
+    for (int i = 0; i < s_day_cache_count; ++i) {
+        if (strcmp(s_day_cache[i].date, date) == 0) {
+            return &s_day_cache[i];
+        }
+    }
+    return nullptr;
+}
+
+// Appends one meal-plan item object to the slot for its date.
+bool cache_visit_meal_item(const char *start, const char *end)
+{
+    char date[16] = {};
+    if (!extract_string_field(start, end, "date", date, sizeof(date))) {
+        return true;  // no date field: skip the item
+    }
+    char type[24] = {};
+    char name[96] = {};
+    const bool has_type =
+        extract_string_field(start, end, "entryType", type, sizeof(type));
+    const bool has_name =
+        extract_string_field(start, end, "name", name, sizeof(name));
+
+    CachedMealDay *day = cache_slot_for_date(date);
+    if (day->entry_count >= kCacheEntriesPerDay) {
+        return true;  // this day already holds its maximum
+    }
+    // One line per meal: a cold start parses today's meals twice (the bare
+    // /today array plus the window fetch), and Mealie may itself list the
+    // same recipe more than once (multiple portions). Both cases would show
+    // the meal twice, so deduplicate by name within the day.
+    if (has_name) {
+        for (int i = 0; i < day->entry_count; ++i) {
+            if (strcmp(day->entries[i].recipe_name, name) == 0) {
+                return true;
+            }
+        }
+    }
+    MealPlanEntry &entry = day->entries[day->entry_count++];
+    entry.category[0] = '\0';
+    entry.recipe_name[0] = '\0';
+    if (has_type) {
+        std::strncpy(entry.category, entry_type_german(type),
+                     sizeof(entry.category) - 1);
+        entry.category[sizeof(entry.category) - 1] = '\0';
+    }
+    if (has_name) {
+        std::strncpy(entry.recipe_name, name, sizeof(entry.recipe_name) - 1);
+        entry.recipe_name[sizeof(entry.recipe_name) - 1] = '\0';
+    }
+    return true;
+}
+
+// Parses one Mealie response body into the cache. /today answers with a bare
+// array, date-filtered queries with a paginated envelope {"items":[...],
+// "total_pages":N}; total_pages is reported back for the fetch loop.
+void cache_parse_meal_body(const char *body, int &total_pages)
+{
+    total_pages = 1;
+    long pages = 1;
+    if (extract_int_field(body, body + strlen(body), "total_pages", pages) &&
+        pages > 1 && pages <= 16) {
+        total_pages = static_cast<int>(pages);
+    }
+    const char *p = body;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') {
+        ++p;
+    }
+    if (*p == '[') {
+        walk_json_array_at(p + 1, cache_visit_meal_item);
+    } else {
+        walk_json_array(body, "\"items\"", cache_visit_meal_item);
+    }
+}
+
+// Fetches [start_date, end_date] from Mealie, following pagination, and stores
+// every day in the cache. Returns ESP_OK when at least the first page arrived.
+esp_err_t fetch_meal_plan_window(const char *start_date, const char *end_date)
+{
+    char url[384];
+    esp_err_t result = ESP_FAIL;
+    int total_pages = 1;
+    for (int page = 1; page <= total_pages; ++page) {
+        std::snprintf(url, sizeof(url),
+                      "%s/api/households/mealplans?start_date=%s&end_date=%s"
+                      "&page=%d",
+                      MEALIE_BASE_URL_MACRO, start_date, end_date, page);
+        const esp_err_t err =
+            http_get_json(url, MEALIE_TOKEN_MACRO, s_meal_body,
+                          sizeof(s_meal_body));
+        if (err != ESP_OK) {
+            ESP_LOGW(kTag, "Meal plan window page %d failed: %s", page,
+                     esp_err_to_name(err));
+            break;  // keep whatever earlier pages cached
+        }
+        cache_parse_meal_body(s_meal_body, total_pages);
+        result = ESP_OK;
+    }
+    return result;
+}
+
+}  // namespace
+
+void update_meal_plan(AppState &state, bool force_refresh)
+{
+    // The OK button posts RefreshPage: honour it with a genuinely fresh fetch.
+    if (force_refresh) {
+        s_day_cache_count = 0;
+    }
+
+    // 1. Cache hit: serve the shown day without touching the network.
+    const CachedMealDay *cached = cache_find_date(state.meal_plan.date);
+    if (cached != nullptr) {
+        state.meal_plan.valid = true;
+        state.meal_plan.error = ESP_OK;
+        state.meal_plan.entry_count = cached->entry_count;
+        if (cached->entry_count > 0) {
+            std::memcpy(state.meal_plan.entries, cached->entries,
+                        static_cast<size_t>(cached->entry_count) *
+                            sizeof(MealPlanEntry));
+        }
+        ESP_LOGI(kTag, "Meal plan %s: %d entries (cache)",
+                 state.meal_plan.date, state.meal_plan.entry_count);
+        return;
+    }
+
+    // 2. Cold start: the device has no clock of its own, so ask the server
+    //    which day "today" is before a window can be built around it.
+    if (state.meal_plan.date[0] == '\0') {
+        const esp_err_t err = http_get_json(
+            MEALIE_BASE_URL_MACRO "/api/households/mealplans/today",
+            MEALIE_TOKEN_MACRO, s_meal_body, sizeof(s_meal_body));
+        if (err != ESP_OK) {
+            state.meal_plan.valid = false;
+            state.meal_plan.error = err;
+            state.meal_plan.entry_count = 0;
+            ESP_LOGW(kTag, "Meal plan fetch failed: %s",
+                     esp_err_to_name(err));
+            return;
+        }
+        int total_pages = 1;
+        cache_parse_meal_body(s_meal_body, total_pages);
+        if (s_day_cache_count == 0) {
+            // Nothing planned today: no anchor date, nothing to show.
+            state.meal_plan.valid = true;
+            state.meal_plan.error = ESP_OK;
+            state.meal_plan.entry_count = 0;
+            ESP_LOGI(kTag, "Meal plan: no entries today");
+            return;
+        }
+        std::snprintf(state.meal_plan.date, sizeof(state.meal_plan.date), "%s",
+                      s_day_cache[0].date);
+    }
+
+    // 3. Cache miss: fetch the window around the shown day so neighbouring
+    //    days are cached too — day swipes then stay offline-fast.
+    char window_start[16] = {};
+    char window_end[16] = {};
+    std::snprintf(window_start, sizeof(window_start), "%s",
+                  state.meal_plan.date);
+    shift_iso_date(window_start, -kCacheWindowBack);
+    std::snprintf(window_end, sizeof(window_end), "%s", state.meal_plan.date);
+    shift_iso_date(window_end, kCacheWindowFwd);
+    const esp_err_t err = fetch_meal_plan_window(window_start, window_end);
+    if (err != ESP_OK) {
+        state.meal_plan.valid = false;
+        state.meal_plan.error = err;
+        state.meal_plan.entry_count = 0;
+        ESP_LOGW(kTag, "Meal plan window fetch failed: %s",
+                 esp_err_to_name(err));
+        return;
+    }
+    // Mark every day of the window as fetched — including the unplanned ones —
+    // so swiping through a run of empty days stays cache-fast too.
+    char probe[16] = {};
+    std::snprintf(probe, sizeof(probe), "%s", window_start);
+    for (int i = 0; i <= kCacheWindowBack + kCacheWindowFwd; ++i) {
+        cache_slot_for_date(probe);
+        shift_iso_date(probe, 1);
+    }
+
+    const CachedMealDay *day = cache_find_date(state.meal_plan.date);
+    state.meal_plan.valid = true;
+    state.meal_plan.error = ESP_OK;
+    state.meal_plan.entry_count = day != nullptr ? day->entry_count : 0;
+    if (day != nullptr && day->entry_count > 0) {
+        std::memcpy(state.meal_plan.entries, day->entries,
+                    static_cast<size_t>(day->entry_count) *
+                        sizeof(MealPlanEntry));
+    }
+    ESP_LOGI(kTag, "Meal plan %s: %d entries (window %s..%s)",
+             state.meal_plan.date, state.meal_plan.entry_count, window_start,
+             window_end);
+}
+
+void update_recipe(AppState &state)
+{
+    if (state.selected_recipe_id < 0) {
+        return;
+    }
+    char url[256];
+    snprintf(url, sizeof(url), "%s/api/recipes/%s",
+             MEALIE_BASE_URL_MACRO, "07385217-9ed1-4b08-83ce-d8639d6355e1");
+    // NOTE: The recipe id is a UUID, not an int. We store it as a string in
+    // AppState when navigating from the meal plan. For now, use a fixed id.
+
+    char body[4096] = {};
+    const esp_err_t result = http_get_json(url, MEALIE_TOKEN_MACRO, body, sizeof(body));
+    state.recipe.valid = result == ESP_OK;
+    state.recipe.error = result;
+
+    if (result != ESP_OK) {
+        ESP_LOGW(kTag, "Recipe fetch failed: %s", esp_err_to_name(result));
+        return;
+    }
+
+    char name[128] = {};
+    if (extract_string_field(body, body + strlen(body), "name", name, sizeof(name))) {
+        std::strncpy(state.recipe.name, name, sizeof(state.recipe.name) - 1);
+        state.recipe.name[sizeof(state.recipe.name) - 1] = '\0';
+    }
+    // Extract ingredient "display" fields.
+    state.recipe.ingredient_count = 0;
+    const char *pos = body;
+    while ((pos = strstr(pos, "\"display\":\"")) != nullptr) {
+        pos += strlen("\"display\":\"");
+        if (state.recipe.ingredient_count < 8) {
+            snprintf(state.recipe.ingredients[state.recipe.ingredient_count],
+                     sizeof(state.recipe.ingredients[state.recipe.ingredient_count]),
+                     "%.*s", 95, pos);
+            ++state.recipe.ingredient_count;
+        }
+    }
+}

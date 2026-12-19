@@ -1,0 +1,276 @@
+#include "app.h"
+
+#include "app_data.h"
+#include "canvas.h"
+#include "esp_log.h"
+#include "meal_plan_page.h"
+#include "page.h"
+#include "shopping_list_page.h"
+#include "sticky_display.h"
+
+namespace {
+
+constexpr char kTag[] = "app";
+constexpr int kCyclePageCount = 3;
+
+const char *page_name(PageId page)
+{
+    switch (page) {
+    case PageId::ShoppingList:
+        return "ShoppingList";
+    case PageId::MealPlan:
+        return "MealPlan";
+    case PageId::Recipe:
+        return "Recipe";
+    case PageId::AiVoice:
+        return "AiVoice";
+    }
+    return "Unknown";
+}
+
+// Slot of a page inside the Up/Down cycle. The Recipe drill-down belongs to
+// the MealPlan slot: pressing Up/Down there rejoins the main cycle.
+int cycle_slot(PageId page)
+{
+    switch (page) {
+    case PageId::ShoppingList:
+        return 0;
+    case PageId::MealPlan:
+    case PageId::Recipe:
+        return 1;
+    case PageId::AiVoice:
+        return 2;
+    }
+    return 0;
+}
+
+PageId page_for_cycle_slot(int slot)
+{
+    switch (slot) {
+    case 0:
+        return PageId::ShoppingList;
+    case 1:
+        return PageId::MealPlan;
+    case 2:
+        return PageId::AiVoice;
+    default:
+        return PageId::ShoppingList;
+    }
+}
+
+// Keeps the shopping-list scroll offset within [0, count - visible].
+void clamp_shopping_list_scroll(AppState &state)
+{
+    const int visible = shopping_list_visible_rows();
+    const int max_scroll =
+        state.shopping_list.count > visible
+            ? state.shopping_list.count - visible
+            : 0;
+    if (state.shopping_list_scroll > max_scroll) {
+        state.shopping_list_scroll = max_scroll;
+    }
+    if (state.shopping_list_scroll < 0) {
+        state.shopping_list_scroll = 0;
+    }
+}
+
+// Fetch whatever data the selected page needs to display. force_refresh is
+// honoured by the meal plan (OK button): the day cache is dropped so the
+// window is fetched anew.
+void fetch_current_page_data(AppState &state, bool force_refresh = false)
+{
+    // Match the touch swipe behaviour to the current page: the shopping
+    // list scrolls on vertical swipes, the meal plan steps days on
+    // horizontal swipes. Vertical swipes never switch pages/apps — that is
+    // the physical Up/Down buttons' job alone.
+    app_event_set_swipe_mode(
+        state.current_page == PageId::ShoppingList
+            ? TouchSwipeMode::ListScroll
+            : (state.current_page == PageId::MealPlan
+                   ? TouchSwipeMode::DayNav
+                   : TouchSwipeMode::PageSwitch));
+    switch (state.current_page) {
+    case PageId::ShoppingList:
+        update_shopping_list(state);
+        clamp_shopping_list_scroll(state);
+        break;
+    case PageId::MealPlan:
+        update_meal_plan(state, force_refresh);
+        break;
+    case PageId::Recipe:
+        update_recipe(state);
+        break;
+    case PageId::AiVoice:
+        break;  // Voice view is on hold.
+    }
+}
+
+}  // namespace
+
+void select_previous_page(AppState &state)
+{
+    const int slot = (cycle_slot(state.current_page) + kCyclePageCount - 1) %
+                     kCyclePageCount;
+    state.current_page = page_for_cycle_slot(slot);
+}
+
+void select_next_page(AppState &state)
+{
+    const int slot = (cycle_slot(state.current_page) + 1) % kCyclePageCount;
+    state.current_page = page_for_cycle_slot(slot);
+}
+
+esp_err_t refresh_current_page(const AppState &state)
+{
+    // Adaptive refresh cycle (see sticky_display.cpp): every 8th update is a
+    // clean 4-level full refresh, the ones in between are fast monochrome
+    // partials. Partials are B/W on this panel, so AA glyph edges survive
+    // until the next full refresh — the CrossPoint reader trade-off.
+    ESP_LOGI(kTag, "Refreshing page %s", page_name(state.current_page));
+    const esp_err_t result = sticky_display_refresh();
+    ESP_LOGI(kTag, "Refresh done: %s", sticky_display_last_refresh_mode());
+    return result;
+}
+
+// Tap handling, dispatched per page. Returns ESP_OK for ignored taps.
+esp_err_t handle_tap(Canvas &canvas, AppState &state, int page_x, int page_y)
+{
+    switch (state.current_page) {
+    case PageId::ShoppingList: {
+        const int index = shopping_list_item_index_at(state, page_y);
+        if (index < 0) {
+            return ESP_OK;
+        }
+        ShoppingItem &item = state.shopping_list.items[index];
+        if (item.id <= 0) {
+            ESP_LOGW(kTag, "Tapped item '%s' has no Koffan id; ignoring",
+                     item.name);
+            return ESP_OK;
+        }
+        const esp_err_t result = koffan_toggle_item(item.id);
+        if (result != ESP_OK) {
+            return result;  // the main loop logs the failure
+        }
+        item.completed = !item.completed;
+        ESP_LOGI(kTag, "Toggled '%s' -> completed=%d", item.name,
+                 static_cast<int>(item.completed));
+        // Toggling re-orders in place only: the unticked-first regrouping is
+        // applied on the next scroll or page switch (see the ScrollList case),
+        // not on every tap, so rows stay put while the user ticks items off.
+        render_current_page(canvas, state);
+        return refresh_current_page(state);
+    }
+    case PageId::MealPlan: {
+        const MealPlanHit hit = meal_plan_hit_test(page_x, page_y);
+        if (hit == MealPlanHit::None) {
+            return ESP_OK;
+        }
+        shift_iso_date(state.meal_plan.date,
+                       hit == MealPlanHit::PreviousDay ? -1 : 1);
+        ESP_LOGI(kTag, "Meal plan day now '%s'", state.meal_plan.date);
+        update_meal_plan(state);
+        render_current_page(canvas, state);
+        return refresh_current_page(state);
+    }
+    case PageId::Recipe:
+    case PageId::AiVoice:
+        break;  // no tap actions yet
+    }
+    return ESP_OK;
+}
+
+esp_err_t handle_app_event(Canvas &canvas,
+                           AppState &state,
+                           AppEvent event)
+{
+    switch (event) {
+    case AppEvent::TouchTap: {
+        uint16_t tap_x = 0;
+        uint16_t tap_y = 0;
+        app_event_take_tap(tap_x, tap_y);
+        ESP_LOGI(kTag, "Tap at (%u,%u) on page %s", tap_x, tap_y,
+                 page_name(state.current_page));
+        return handle_tap(canvas, state, tap_x, tap_y);
+    }
+    case AppEvent::ScrollList: {
+        if (state.current_page != PageId::ShoppingList) {
+            return ESP_OK;  // stale scroll from a previous page
+        }
+        const int rows = app_event_take_scroll();
+        if (rows == 0) {
+            return ESP_OK;
+        }
+        // Regroup unticked-first at this navigation breakpoint: tapping alone
+        // never re-orders the list (see handle_tap), so the reordering is
+        // deferred until the user scrolls or switches/redraws the page.
+        shopping_list_sort_unchecked_first(state);
+        // End-of-list snap: when a swipe toward either end leaves at most one
+        // page (kVisibleRows items) still to scroll to that end, jump straight
+        // to it. Without this the last leg took two swipes ("13 and 3"): the
+        // first moved 13 rows, the second clamped onto the end. Now a swipe
+        // made while <=16 items remain scrolls all of them into view at once.
+        const int before = state.shopping_list_scroll;
+        const int visible = shopping_list_visible_rows();
+        const int max_scroll =
+            state.shopping_list.count > visible
+                ? state.shopping_list.count - visible
+                : 0;
+        if (rows > 0 && max_scroll - before <= visible) {
+            state.shopping_list_scroll = max_scroll;  // snap to the bottom
+        } else if (rows < 0 && before <= visible) {
+            state.shopping_list_scroll = 0;  // snap to the top
+        } else {
+            state.shopping_list_scroll = before + rows;
+            clamp_shopping_list_scroll(state);
+        }
+        ESP_LOGI(kTag, "Scroll %+d rows -> first visible row %d", rows,
+                 state.shopping_list_scroll);
+        render_current_page(canvas, state);
+        return refresh_current_page(state);
+    }
+    case AppEvent::PreviousDay:
+    case AppEvent::NextDay: {
+        if (state.current_page != PageId::MealPlan) {
+            return ESP_OK;  // stale day event from a previous page
+        }
+        // Rapid swipes queue several day events; each one would cost a full
+        // render+refresh (~1 s of panel time). Collapse the queued burst into
+        // a single net day shift so the display catches up in one refresh
+        // instead of lagging seconds behind the finger.
+        int total = event == AppEvent::NextDay ? 1 : -1;
+        total += app_event_take_day_burst();
+        shift_iso_date(state.meal_plan.date, total);
+        ESP_LOGI(kTag, "Meal plan day now '%s' (burst %+d)",
+                 state.meal_plan.date, total);
+        update_meal_plan(state);
+        render_current_page(canvas, state);
+        return refresh_current_page(state);
+    }
+    case AppEvent::PreviousPage:
+    case AppEvent::NextPage: {
+        if (event == AppEvent::PreviousPage) {
+            select_previous_page(state);
+        } else {
+            select_next_page(state);
+        }
+        fetch_current_page_data(state);
+        render_current_page(canvas, state);
+        const esp_err_t result = refresh_current_page(state);
+        return result;
+    }
+    case AppEvent::RefreshPage:
+        fetch_current_page_data(state, /*force_refresh=*/true);
+        render_current_page(canvas, state);
+        return refresh_current_page(state);
+    case AppEvent::ClockMinuteTick:
+        // No page shows a live clock yet; data is fetched on demand.
+        return ESP_OK;
+    case AppEvent::OrientationChanged:
+        ESP_LOGI(kTag, "Orientation change requested (not yet supported)");
+        return ESP_OK;
+    case AppEvent::EnterDeepSleep:
+        ESP_LOGW(kTag, "Deep sleep requested (not yet supported)");
+        return ESP_OK;
+    }
+    return ESP_OK;
+}
