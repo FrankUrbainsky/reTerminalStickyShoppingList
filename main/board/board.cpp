@@ -1,6 +1,7 @@
 #include "board.h"
 
 #include "driver/gpio.h"
+#include "esp_log.h"
 #include "esp_sleep.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -8,16 +9,24 @@
 
 namespace {
 
+constexpr char kTag[] = "board";
+
 i2c_master_bus_handle_t s_sensor_i2c_bus = nullptr;
 
 }  // namespace
 
 esp_err_t board_init()
 {
+    // esp_sleep_get_wakeup_causes() returns a bitmask. On a cold boot it sets
+    // BIT(ESP_SLEEP_WAKEUP_UNDEFINED) (bit 0), so "woke from deep sleep" means
+    // some cause bit *other than* that placeholder is set.
+    const uint32_t wakeup_causes = esp_sleep_get_wakeup_causes();
     const bool woke_from_deep_sleep =
-        esp_sleep_get_wakeup_cause() != ESP_SLEEP_WAKEUP_UNDEFINED;
+        (wakeup_causes & ~static_cast<uint32_t>(BIT(ESP_SLEEP_WAKEUP_UNDEFINED))) != 0;
 
     if (woke_from_deep_sleep) {
+        ESP_LOGI(kTag, "Woke from deep sleep (causes 0x%08lx)",
+                 static_cast<unsigned long>(wakeup_causes));
         // POWER_HOLD and POWER_LOCK were retained across deep sleep. Preload
         // both output levels before releasing the holds so the board never
         // briefly drops its own power latch.
@@ -95,4 +104,21 @@ esp_err_t board_init()
 i2c_master_bus_handle_t board_sensor_i2c_bus()
 {
     return s_sensor_i2c_bus;
+}
+
+esp_err_t board_enter_deep_sleep()
+{
+    // Hold every pad state across deep sleep: POWER_HOLD/POWER_LOCK must stay
+    // asserted or the board drops its own power latch, and GPIO4's pull-up
+    // keeps the wake input defined while the power button is not pressed.
+    gpio_deep_sleep_hold_en();
+    const esp_err_t result = esp_sleep_enable_ext1_wakeup(
+        (1ULL << PIN_POWER_BTN), ESP_EXT1_WAKEUP_ANY_LOW);
+    if (result != ESP_OK) {
+        return result;
+    }
+    ESP_LOGI(kTag, "Entering deep sleep; wake: power button (GPIO %d)",
+             PIN_POWER_BTN);
+    esp_deep_sleep_start();
+    return ESP_ERR_INVALID_STATE;  // unreachable on success
 }

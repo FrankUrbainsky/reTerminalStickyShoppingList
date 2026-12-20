@@ -1,6 +1,8 @@
 #include "app.h"
 
 #include "app_data.h"
+#include "app_idle.h"
+#include "board.h"
 #include "canvas.h"
 #include "esp_log.h"
 #include "homebox_page.h"
@@ -9,6 +11,7 @@
 #include "recipe_page.h"
 #include "shopping_list_page.h"
 #include "sticky_display.h"
+#include "sticky_touch.h"
 
 namespace {
 
@@ -30,6 +33,48 @@ const char *page_name(PageId page)
         return "AiVoice";
     }
     return "Unknown";
+}
+
+// Per-page idle timeout before the device deep-sleeps (user policy: the
+// two reading pages — recipe drill-down and the AI voice view — get 30
+// minutes; everything else 10).
+constexpr uint32_t kIdleTimeoutMs = 10u * 60u * 1000u;
+constexpr uint32_t kIdleTimeoutLongMs = 30u * 60u * 1000u;
+
+uint32_t idle_timeout_ms_for(const AppState &state)
+{
+    switch (state.current_page) {
+    case PageId::Recipe:
+    case PageId::AiVoice:
+        return kIdleTimeoutLongMs;
+    default:
+        return kIdleTimeoutMs;
+    }
+}
+
+// True for events that represent user activity and restart the idle
+// countdown. Sensor ticks and the sleep request itself do not count.
+bool is_user_activity(AppEvent event)
+{
+    switch (event) {
+    case AppEvent::PreviousPage:
+    case AppEvent::NextPage:
+    case AppEvent::RefreshPage:
+    case AppEvent::TouchTap:
+    case AppEvent::ScrollList:
+    case AppEvent::PreviousDay:
+    case AppEvent::NextDay:
+    case AppEvent::RecipePrevPage:
+    case AppEvent::RecipeNextPage:
+    case AppEvent::SwipeBack:
+    case AppEvent::AiVoiceRequest:
+        return true;
+    case AppEvent::OrientationChanged:
+    case AppEvent::ClockMinuteTick:
+    case AppEvent::EnterDeepSleep:
+        return false;
+    }
+    return false;
 }
 
 // Slot of a page inside the Up/Down cycle. The Recipe drill-down belongs to
@@ -216,12 +261,14 @@ void select_previous_page(AppState &state)
     const int slot = (cycle_slot(state.current_page) + kCyclePageCount - 1) %
                      kCyclePageCount;
     state.current_page = page_for_cycle_slot(slot);
+    app_idle_set_timeout_ms(idle_timeout_ms_for(state));
 }
 
 void select_next_page(AppState &state)
 {
     const int slot = (cycle_slot(state.current_page) + 1) % kCyclePageCount;
     state.current_page = page_for_cycle_slot(slot);
+    app_idle_set_timeout_ms(idle_timeout_ms_for(state));
 }
 
 esp_err_t refresh_current_page(const AppState &state)
@@ -280,6 +327,7 @@ esp_err_t handle_tap(Canvas &canvas, AppState &state, int page_x, int page_y)
                      entry.recipe_id);
             update_recipe(state, entry.recipe_id);
             state.current_page = PageId::Recipe;
+            app_idle_set_timeout_ms(idle_timeout_ms_for(state));
             // Swipes now page through the drill-down. The tap path bypasses
             // fetch_current_page_data, so set the touch mode directly.
             app_event_set_swipe_mode(TouchSwipeMode::RecipeNav);
@@ -397,6 +445,12 @@ esp_err_t handle_app_event(Canvas &canvas,
                            AppState &state,
                            AppEvent event)
 {
+    // Any user activity restarts the idle countdown with the current page's
+    // timeout; the device then deep-sleeps after the configured quiet period
+    // (10 min, or 30 min on the recipe/AI pages).
+    if (is_user_activity(event)) {
+        app_idle_set_timeout_ms(idle_timeout_ms_for(state));
+    }
     switch (event) {
     case AppEvent::TouchTap: {
         uint16_t tap_x = 0;
@@ -483,6 +537,7 @@ esp_err_t handle_app_event(Canvas &canvas,
                 ESP_LOGI(kTag, "Recipe left via back swipe; meal plan");
                 state.current_page = PageId::MealPlan;
                 fetch_current_page_data(state);
+                app_idle_set_timeout_ms(idle_timeout_ms_for(state));
                 render_current_page(canvas, state);
                 return refresh_current_page(state);
             }
@@ -540,9 +595,27 @@ esp_err_t handle_app_event(Canvas &canvas,
     case AppEvent::OrientationChanged:
         ESP_LOGI(kTag, "Orientation change requested (not yet supported)");
         return ESP_OK;
-    case AppEvent::EnterDeepSleep:
-        ESP_LOGW(kTag, "Deep sleep requested (not yet supported)");
+    case AppEvent::AiVoiceRequest:
+        ESP_LOGI(kTag, "AI voice view requested (not yet supported)");
         return ESP_OK;
+    case AppEvent::EnterDeepSleep: {
+        // Idle timeout reached (app_idle.cpp): park the peripherals and
+        // sleep. The power button is the only wake source; waking is a
+        // full reboot, so no state has to survive the sleep itself.
+        ESP_LOGI(kTag, "Entering deep sleep after idle timeout");
+        const esp_err_t touch_result = sticky_touch_prepare_sleep();
+        if (touch_result != ESP_OK) {
+            ESP_LOGW(kTag, "Touch sleep preparation failed (%s); sleeping anyway",
+                     esp_err_to_name(touch_result));
+        }
+        const esp_err_t result = board_enter_deep_sleep();
+        // Only reached when deep sleep could not be entered: re-arm input
+        // so the queued sleep requests stop consuming events.
+        app_event_cancel_sleep();
+        ESP_LOGE(kTag, "Deep sleep failed (%s); staying awake",
+                 esp_err_to_name(result));
+        return result;
+    }
     }
     return ESP_OK;
 }

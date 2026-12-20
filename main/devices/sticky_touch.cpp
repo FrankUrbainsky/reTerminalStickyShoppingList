@@ -121,6 +121,8 @@ const char *event_name(AppEvent event)
         return "ClockMinuteTick";
     case AppEvent::EnterDeepSleep:
         return "EnterDeepSleep";
+    case AppEvent::AiVoiceRequest:
+        return "AiVoiceRequest";
     }
     return "Unknown";
 }
@@ -365,5 +367,23 @@ esp_err_t sticky_touch_stop()
     }
 
     ESP_LOGI(kTag, "Touch polling stopped");
+    return ESP_OK;
+}
+
+esp_err_t sticky_touch_prepare_sleep()
+{
+    const esp_err_t result = sticky_touch_stop();
+    if (result != ESP_OK) {
+        return result;
+    }
+    if (!s_controller_ready) {
+        return ESP_OK;
+    }
+    // The sleep command also drives the INT pin low from the ESP side, so a
+    // floating interrupt line cannot matter while the chip is asleep. Waking
+    // from deep sleep reboots the firmware, which re-initialises the GT911.
+    if (!s_controller.enterSleepMode()) {
+        ESP_LOGW(kTag, "GT911 sleep command failed; it stays awake");
+    }
     return ESP_OK;
 }

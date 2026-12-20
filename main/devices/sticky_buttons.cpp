@@ -46,7 +46,7 @@ esp_err_t create_button(int gpio,
                         AppEvent event,
                         button_handle_t *button,
                         bool register_long_press = false,
-                        AppEvent long_press_event = AppEvent::EnterDeepSleep)
+                        AppEvent long_press_event = AppEvent::AiVoiceRequest)
 {
     button_config_t button_config = {};
     button_config.long_press_time = kLongPressTimeMs;
@@ -135,11 +135,13 @@ esp_err_t sticky_buttons_init()
         cleanup();
         return result;
     }
+    // Long-press is reserved for the future AI voice view; deep sleep is
+    // idle-triggered only (see app_idle.cpp), never by a button.
     result = create_button(PIN_BTN_OK,
                          AppEvent::RefreshPage,
                          &s_refresh_button,
                          true,
-                         AppEvent::EnterDeepSleep);
+                         AppEvent::AiVoiceRequest);
     if (result != ESP_OK) {
         cleanup();
         return result;

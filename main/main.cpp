@@ -1,6 +1,7 @@
 #include "app/app.h"
 #include "app/app_clock.h"
 #include "app/app_data.h"
+#include "app/app_idle.h"
 #include "board/board.h"
 #include "nvs_flash.h"
 #include "ui/canvas.h"
@@ -45,6 +46,7 @@ extern "C" void app_main()
     ESP_ERROR_CHECK(wifi_connect());
     ESP_ERROR_CHECK(sticky_display_init());
     ESP_ERROR_CHECK(app_event_init());
+    ESP_ERROR_CHECK(app_idle_init());
     ESP_ERROR_CHECK(sticky_buttons_init());
     init_optional("Buzzer", sticky_buzzer_init());
     init_optional("Touch", sticky_touch_init());

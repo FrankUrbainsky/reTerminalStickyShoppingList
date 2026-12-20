@@ -6,6 +6,7 @@ idf_component_register(
         "app/app_clock.cpp"
         "app/app_data.cpp"
         "app/app_event.cpp"
+        "app/app_idle.cpp"
         "board/board.cpp"
 
         # Display and input devices
