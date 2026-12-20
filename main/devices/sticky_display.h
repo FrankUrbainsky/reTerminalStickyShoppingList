@@ -31,8 +31,15 @@ const char *sticky_display_last_refresh_mode();
 
 // Transposes the portrait canvas into the panel's landscape layout and sends
 // it to the panel. Canvas coordinates are a normal 480 x 800, top-left-origin
-// portrait system; the 90-degree transpose is handled internally.
+// portrait system; the 90-degree transpose is handled internally. Uses the fast
+// adaptive cycle: a monochrome full drive every 8th refresh, DU partials in
+// between (see sticky_display.cpp).
 esp_err_t sticky_display_refresh();
+
+// Optional four-level (Gray4) full drive: renders anti-aliased glyph edges but
+// costs a full-panel drive (~2-3 s) on every call. Not used by the default fast
+// cycle; offered for anyone who prefers smoothness over speed.
+esp_err_t sticky_display_refresh_gray4();
 
 // Refreshes black-and-white changes made to Canvas since the previous refresh.
 // Sends a full comparison frame through the detected controller's driver;

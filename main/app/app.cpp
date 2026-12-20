@@ -131,9 +131,9 @@ void select_next_page(AppState &state)
 esp_err_t refresh_current_page(const AppState &state)
 {
     // Adaptive refresh cycle (see sticky_display.cpp): every 8th update is a
-    // clean 4-level full refresh, the ones in between are fast monochrome
-    // partials. Partials are B/W on this panel, so AA glyph edges survive
-    // until the next full refresh — the CrossPoint reader trade-off.
+    // clean monochrome full refresh, the ones in between are fast DU partials.
+    // Partials are B/W on this panel, so this is the fast, ghost-free default;
+    // sticky_display_refresh_gray4() is the smooth-but-slow 4-level alternative.
     ESP_LOGI(kTag, "Refreshing page %s", page_name(state.current_page));
     const esp_err_t result = sticky_display_refresh();
     ESP_LOGI(kTag, "Refresh done: %s", sticky_display_last_refresh_mode());

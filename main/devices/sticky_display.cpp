@@ -19,28 +19,31 @@ namespace {
 constexpr size_t kFramebufferStride = kStickyDisplayWidth / 4U;
 constexpr size_t kFramebufferSize = kFramebufferStride * kStickyDisplayHeight;
 // Panel rows are always kPanelWidth pixels wide, independent of the portrait
-// page geometry: 800 px = 100 bytes at 1 bpp.
+// page geometry: 800 px = 100 bytes at 1 bpp, 200 bytes at 2 bpp (Gray4).
 constexpr size_t kPanelStrideMono = kPanelWidth / 8U;
+constexpr size_t kPanelStrideGray4 = kPanelWidth / 4U;
 
 seeed_epaper_panel_handle_t s_panel = nullptr;
 spi_device_handle_t s_spi_device = nullptr;
 uint8_t *s_framebuffer = nullptr;
 uint8_t *s_rotated_framebuffer = nullptr;
+uint8_t *s_gray4_framebuffer = nullptr;
 Canvas *s_canvas = nullptr;
 constexpr unsigned kPartialRefreshLimit = 20;
 unsigned s_partial_refresh_count = 0;
-// CrossPoint-style refresh cycle: every kFullRefreshEvery-th refresh is a full
-// drive, the ones in between are fast monochrome partials (DU waveform).
-// CrossPoint ships the same policy for its e-reader (setting: every
-// 1/5/10/15/30 pages, default 15).
+// Refresh cycle: fast monochrome DU partials in between, one monochrome full
+// drive (0xF4) every kFullRefreshEvery-th refresh; the first after boot is full.
+// This is the fast, ghost-free configuration the device ships with.
 //
-// The periodic full must be the MONO full (0xF4), not the 4-level Gray4 full
-// (0xD7). Gray4 drives anti-aliased glyph edges to intermediate gray levels,
-// but the SSD1677 partial refresh is a 1-bit RAM comparison (plane 0x24 vs
-// 0x26): an intermediate physical level is invisible to it, so those pixels
-// are never re-driven by later partials and the gray fringe persists until
-// the next full. The mono full drives every pixel to a saturated rail, so the
-// partials that follow always start from a clean state.
+// Why the periodic full is MONO (0xF4) and not the 4-level Gray4 full (0xD7):
+// the DU partial waveform is a 1-bit drive that rails every pixel toward black
+// or white, so the panel is B/W between fulls no matter what. A Gray4 full adds
+// anti-aliasing at its slot, but mixing it with the DU partials ghosts badly —
+// the intermediate levels the Gray4 drive leaves behind are invisible to the
+// 1-bit partial comparison, so they accumulate until the next full. The mono
+// full rails every pixel to a saturated level, so the partials that follow
+// always start clean. The all-full 4-level alternative (stable AA, but a
+// ~2-3 s full drive on every update) is sticky_display_refresh_gray4().
 constexpr unsigned kFullRefreshEvery = 8U;
 unsigned s_refreshes_since_full = 0;
 bool s_boot_full_pending = true;
@@ -115,6 +118,27 @@ void transpose_canvas_to_panel_mono(const uint8_t *canvas, uint8_t *destination)
             const uint8_t bit = gray >= 2U ? 1U : 0U;
             destination[destination_row + panel_x / 8U] |=
                 static_cast<uint8_t>(bit << (7U - (panel_x & 7U)));
+        }
+    }
+}
+
+// Transposes the portrait canvas into the panel's four-level layout
+// (800x480 landscape, 2 bpp, four pixels per byte, most significant first —
+// the same packing the Canvas uses). Unlike the mono path this keeps all four
+// gray levels: that is the anti-aliasing data the Gray4 waveform drives.
+void transpose_canvas_to_panel_gray4(const uint8_t *canvas, uint8_t *destination)
+{
+    for (uint16_t panel_y = 0; panel_y < kPanelHeight; ++panel_y) {
+        uint8_t *row =
+            destination + static_cast<size_t>(panel_y) * kPanelStrideGray4;
+        for (uint16_t panel_x = 0; panel_x < kPanelWidth; ++panel_x) {
+            uint16_t page_x = 0;
+            uint16_t page_y = 0;
+            panel_to_page(panel_x, panel_y, page_x, page_y);
+            const uint8_t gray = canvas_gray(canvas, page_x, page_y);
+            const unsigned shift = 6U - 2U * (panel_x & 3U);
+            row[panel_x / 4U] &= static_cast<uint8_t>(~(0x03U << shift));
+            row[panel_x / 4U] |= static_cast<uint8_t>(gray << shift);
         }
     }
 }
@@ -204,11 +228,17 @@ static esp_err_t initialize_display()
         heap_caps_malloc(kFramebufferSize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
     s_rotated_framebuffer = static_cast<uint8_t *>(
         heap_caps_malloc(kFramebufferSize, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
-    if (s_framebuffer == nullptr || s_rotated_framebuffer == nullptr) {
+    s_gray4_framebuffer = static_cast<uint8_t *>(
+        heap_caps_malloc(kPanelStrideGray4 * kPanelHeight,
+                         MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (s_framebuffer == nullptr || s_rotated_framebuffer == nullptr ||
+        s_gray4_framebuffer == nullptr) {
         heap_caps_free(s_framebuffer);
         heap_caps_free(s_rotated_framebuffer);
+        heap_caps_free(s_gray4_framebuffer);
         s_framebuffer = nullptr;
         s_rotated_framebuffer = nullptr;
+        s_gray4_framebuffer = nullptr;
         return ESP_ERR_NO_MEM;
     }
 
@@ -236,8 +266,10 @@ esp_err_t sticky_display_init()
     s_canvas = nullptr;
     heap_caps_free(s_framebuffer);
     heap_caps_free(s_rotated_framebuffer);
+    heap_caps_free(s_gray4_framebuffer);
     s_framebuffer = nullptr;
     s_rotated_framebuffer = nullptr;
+    s_gray4_framebuffer = nullptr;
     if (s_panel != nullptr) {
         seeed_epaper_panel_del(s_panel);
         s_panel = nullptr;
@@ -263,14 +295,40 @@ const char *sticky_display_last_refresh_mode()
     return s_last_refresh_mode;
 }
 
+esp_err_t sticky_display_refresh_gray4()
+{
+    if (s_panel == nullptr || s_canvas == nullptr ||
+        s_gray4_framebuffer == nullptr) {
+        return ESP_ERR_INVALID_STATE;
+    }
+
+    // Stage the full four-level frame: the component splits the canvas's 2 bpp
+    // data into the DTM1 (0x24) / DTM2 (0x26) RAM planes, then the Gray4 commit
+    // drives every pixel from the plane pair through the panel's OTP 4-level
+    // waveform (0xD7). Every refresh re-drives the whole panel, so nothing
+    // accumulates between refreshes.
+    transpose_canvas_to_panel_gray4(s_canvas->data(), s_gray4_framebuffer);
+
+    const seeed_epaper_area_t full_screen = {
+        0, 0, kPanelWidth, kPanelHeight,
+    };
+    ESP_LOGD("sticky_display", "Refresh: gray4 full (4-level)");
+    const esp_err_t write_result = seeed_epaper_panel_write_bitmap_gray4(
+        s_panel, &full_screen, s_gray4_framebuffer, kPanelStrideGray4);
+    if (write_result != ESP_OK) {
+        return finish_refresh(write_result, false);
+    }
+    return finish_refresh(seeed_epaper_panel_commit(
+        s_panel, &full_screen, SEEED_EPAPER_REFRESH_GRAY4), false, true);
+}
+
 esp_err_t sticky_display_refresh()
 {
-    // CrossPoint-style cycle: a full drive every kFullRefreshEvery-th update,
-    // fast monochrome partials (DU) in between. The first refresh after boot is
-    // always full — a partial only drives pixels that differ from the previous
-    // plane, so it cannot clear whatever the panel physically shows after
-    // power-on (CrossPoint promotes the same way via its _needsInitialFull
-    // one-shot).
+    // Fast cycle (see the note at the top of this file): a monochrome full
+    // drive every kFullRefreshEvery-th update, fast monochrome DU partials in
+    // between. The first refresh after boot is always full — a partial only
+    // drives pixels that differ from the previous plane, so it cannot clear
+    // whatever the panel physically shows after power-on.
     if (s_boot_full_pending) {
         s_boot_full_pending = false;
         s_refreshes_since_full = 0;
@@ -374,9 +432,9 @@ esp_err_t sticky_display_standby()
     // driver's busy wait blocks the caller for the full 8 s timeout. This runs
     // on the main loop's idle path, so it froze the app and dropped touch
     // events after every idle period. Omit this redundant app-level standby
-    // job for SSD1677; the panel idles fine without it. (The old gate also
-    // required a Gray4 refresh, which no longer occurs — every refresh is
-    // mono now — so the skip never fired.)
+    // job for SSD1677; the panel idles fine without it. (The periodic full in
+    // the fast cycle is the mono 0xF4 drive, so this Gray4 gate never fires in
+    // the shipped configuration.)
     if (s_model == SEEED_EPAPER_PANEL_SSD1677) {
         s_standby_pending = false;
         return ESP_OK;
