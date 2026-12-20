@@ -16,7 +16,9 @@
 namespace {
 
 constexpr char kTag[] = "app";
-constexpr int kCyclePageCount = 4;
+// Up/Down cycle pages: ShoppingList, MealPlan, Homebox. AiVoice is excluded
+// from the cycle — it only appears when an actual AI voice response arrives.
+constexpr int kCyclePageCount = 3;
 
 const char *page_name(PageId page)
 {
@@ -88,9 +90,10 @@ int cycle_slot(PageId page)
     case PageId::Recipe:
         return 1;
     case PageId::Homebox:
-        return 2;
     case PageId::AiVoice:
-        return 3;
+        // AiVoice is not part of the Up/Down cycle; mapping it onto the last
+        // slot makes Up/Down from there rejoin the main cycle.
+        return 2;
     }
     return 0;
 }
@@ -104,8 +107,6 @@ PageId page_for_cycle_slot(int slot)
         return PageId::MealPlan;
     case 2:
         return PageId::Homebox;
-    case 3:
-        return PageId::AiVoice;
     default:
         return PageId::ShoppingList;
     }

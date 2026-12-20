@@ -12,8 +12,9 @@ void render_current_page(Canvas &canvas, const AppState &state);
 esp_err_t refresh_current_page(const AppState &state);
 
 // Moves the Up/Down page cursor through the main cycle
-// (ShoppingList -> MealPlan -> AiVoice). The Recipe drill-down shares the
-// MealPlan slot, so moving from there rejoins the main cycle.
+// (ShoppingList -> MealPlan -> Homebox). The Recipe drill-down shares the
+// MealPlan slot, so moving from there rejoins the main cycle. AiVoice is not
+// part of the cycle; it only appears when an actual AI voice response arrives.
 void select_previous_page(AppState &state);
 void select_next_page(AppState &state);
 
