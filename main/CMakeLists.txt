@@ -20,6 +20,7 @@ idf_component_register(
 
         # Pages
         "pages/ai_voice_page.cpp"
+        "pages/homebox_page.cpp"
         "pages/meal_plan_page.cpp"
         "pages/page.cpp"
         "pages/recipe_page.cpp"

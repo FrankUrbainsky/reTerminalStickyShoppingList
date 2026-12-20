@@ -45,6 +45,8 @@ def main():
         "KOFFAN_BASE_URL": "",
         "MEALIE_BASE_URL": "",
         "OPEN_WEBUI_BASE_URL": "",
+        "HOMEBOX_TOKEN": "",
+        "HOMEBOX_BASE_URL": "",
         "WIFI_SSID": "",
         "WIFI_PASSWORD": "",
     }

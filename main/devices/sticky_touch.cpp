@@ -113,6 +113,8 @@ const char *event_name(AppEvent event)
         return "RecipePrevPage";
     case AppEvent::RecipeNextPage:
         return "RecipeNextPage";
+    case AppEvent::SwipeBack:
+        return "SwipeBack";
     case AppEvent::OrientationChanged:
         return "OrientationChanged";
     case AppEvent::ClockMinuteTick:
@@ -165,7 +167,8 @@ void touch_task(void *)
                 short_distance > long_distance * 2;
 
             if (vertical_swipe) {
-                if (mode == TouchSwipeMode::ListScroll) {
+                if (mode == TouchSwipeMode::ListScroll ||
+                    mode == TouchSwipeMode::ListScrollBack) {
                     // The shopping list page turns vertical swipes into list
                     // scrolling instead of page switches. Each swipe steps a
                     // fixed number of rows (13 per user request), independent
@@ -229,6 +232,22 @@ void touch_task(void *)
                          event_name(event));
                 if (!app_event_post(event)) {
                     ESP_LOGW(kTag, "App event queue is full");
+                }
+            } else if (horizontal_swipe &&
+                       mode == TouchSwipeMode::ListScrollBack) {
+                // List-style page with a back gesture: a horizontal swipe
+                // along the page's short axis goes back — but only a
+                // left-to-right one (the universal "back" direction). Page
+                // space X arrives mirrored (a physically-left tap lands at
+                // page_x > 240), so left-to-right is delta_short < 0 here.
+                // A right-to-left swipe is ignored.
+                if (delta_short < 0) {
+                    ESP_LOGI(kTag,
+                             "Back swipe: (%u,%u) -> (%u,%u)",
+                             s_start_x, s_start_y, s_last_x, s_last_y);
+                    if (!app_event_post(AppEvent::SwipeBack)) {
+                        ESP_LOGW(kTag, "App event queue is full");
+                    }
                 }
             } else if (classify_tap()) {
                 ESP_LOGI(kTag, "Tap at page (%u,%u) panel=(%u,%u)",

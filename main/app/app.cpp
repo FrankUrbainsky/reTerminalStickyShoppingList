@@ -3,6 +3,7 @@
 #include "app_data.h"
 #include "canvas.h"
 #include "esp_log.h"
+#include "homebox_page.h"
 #include "meal_plan_page.h"
 #include "page.h"
 #include "recipe_page.h"
@@ -12,7 +13,7 @@
 namespace {
 
 constexpr char kTag[] = "app";
-constexpr int kCyclePageCount = 3;
+constexpr int kCyclePageCount = 4;
 
 const char *page_name(PageId page)
 {
@@ -23,6 +24,8 @@ const char *page_name(PageId page)
         return "MealPlan";
     case PageId::Recipe:
         return "Recipe";
+    case PageId::Homebox:
+        return "Homebox";
     case PageId::AiVoice:
         return "AiVoice";
     }
@@ -39,8 +42,10 @@ int cycle_slot(PageId page)
     case PageId::MealPlan:
     case PageId::Recipe:
         return 1;
-    case PageId::AiVoice:
+    case PageId::Homebox:
         return 2;
+    case PageId::AiVoice:
+        return 3;
     }
     return 0;
 }
@@ -53,6 +58,8 @@ PageId page_for_cycle_slot(int slot)
     case 1:
         return PageId::MealPlan;
     case 2:
+        return PageId::Homebox;
+    case 3:
         return PageId::AiVoice;
     default:
         return PageId::ShoppingList;
@@ -75,24 +82,102 @@ void clamp_shopping_list_scroll(AppState &state)
     }
 }
 
+// Keeps the Homebox item scroll offset within [0, count - visible].
+void clamp_homebox_item_scroll(AppState &state)
+{
+    const int visible = homebox_visible_rows();
+    const int max_scroll =
+        state.homebox.item_count > visible
+            ? state.homebox.item_count - visible
+            : 0;
+    if (state.homebox.item_scroll > max_scroll) {
+        state.homebox.item_scroll = max_scroll;
+    }
+    if (state.homebox.item_scroll < 0) {
+        state.homebox.item_scroll = 0;
+    }
+}
+
+// End-of-list snap shared by the shopping list and the Homebox item view:
+// when a swipe toward either end leaves at most one visible page (kVisibleRows
+// items) still to scroll to that end, jump straight to it. Without this the
+// last leg took two swipes ("13 and 3"): the first moved 13 rows, the second
+// clamped onto the end.
+int scroll_offset_with_snap(int before, int rows, int count, int visible)
+{
+    const int max_scroll = count > visible ? count - visible : 0;
+    if (rows > 0 && max_scroll - before <= visible) {
+        return max_scroll;  // snap to the bottom
+    }
+    if (rows < 0 && before <= visible) {
+        return 0;  // snap to the top
+    }
+    int offset = before + rows;
+    if (offset > max_scroll) {
+        offset = max_scroll;
+    }
+    if (offset < 0) {
+        offset = 0;
+    }
+    return offset;
+}
+
+// Fetches the Homebox data for the current sub-view: the container overview
+// always, plus the opened container's items when one is selected. The
+// sub-view persists across cycle visits, so a stale selection is guarded
+// against the freshly fetched container list.
+void fetch_homebox_page(AppState &state)
+{
+    HomeboxData &hb = state.homebox;
+    // A fetch re-reads the server state: close any open overlay so it
+    // can never reference a stale row after the list changed.
+    hb.overlay_open = false;
+    update_homebox_overview(state);
+    if (hb.selected_container >= hb.container_count) {
+        // The container list shrank (or emptied) while the page was away.
+        ESP_LOGW(kTag, "Homebox: container %d no longer exists; overview",
+                 hb.selected_container);
+        hb.selected_container = -1;
+    }
+    if (hb.selected_container >= 0) {
+        const esp_err_t result = update_homebox_items(state);
+        if (result != ESP_OK) {
+            // Item fetch failed: fall back to the overview so the screen
+            // always shows something coherent.
+            ESP_LOGW(kTag, "Homebox items unavailable (%s); overview shown",
+                     esp_err_to_name(result));
+            hb.selected_container = -1;
+        }
+    }
+}
+
+// How the touch layer should treat swipes on the current page. The Homebox
+// mode depends on the sub-view: the overview's few rows always fit on
+// screen, so swipes are ignored there; the item view scrolls vertically and
+// treats a horizontal left-to-right swipe as "back".
+TouchSwipeMode swipe_mode_for_page(const AppState &state)
+{
+    switch (state.current_page) {
+    case PageId::ShoppingList:
+        return TouchSwipeMode::ListScroll;
+    case PageId::MealPlan:
+        return TouchSwipeMode::DayNav;
+    case PageId::Recipe:
+        return TouchSwipeMode::RecipeNav;
+    case PageId::Homebox:
+        return homebox_overview_shown(state) ? TouchSwipeMode::PageSwitch
+                                              : TouchSwipeMode::ListScrollBack;
+    case PageId::AiVoice:
+        return TouchSwipeMode::PageSwitch;
+    }
+    return TouchSwipeMode::PageSwitch;
+}
+
 // Fetch whatever data the selected page needs to display. force_refresh is
 // honoured by the meal plan (OK button): the day cache is dropped so the
 // window is fetched anew.
 void fetch_current_page_data(AppState &state, bool force_refresh = false)
 {
-    // Match the touch swipe behaviour to the current page: the shopping
-    // list scrolls on vertical swipes, the meal plan steps days on
-    // horizontal swipes, the recipe drill-down pages through on swipes in
-    // either direction. Vertical swipes never switch pages/apps — that is
-    // the physical Up/Down buttons' job alone.
-    app_event_set_swipe_mode(
-        state.current_page == PageId::ShoppingList
-            ? TouchSwipeMode::ListScroll
-            : (state.current_page == PageId::MealPlan
-                   ? TouchSwipeMode::DayNav
-                   : (state.current_page == PageId::Recipe
-                          ? TouchSwipeMode::RecipeNav
-                          : TouchSwipeMode::PageSwitch)));
     switch (state.current_page) {
     case PageId::ShoppingList:
         update_shopping_list(state);
@@ -108,9 +193,20 @@ void fetch_current_page_data(AppState &state, bool force_refresh = false)
         update_recipe(state,
                       state.recipe.id[0] != '\0' ? state.recipe.id : nullptr);
         break;
+    case PageId::Homebox:
+        fetch_homebox_page(state);
+        break;
     case PageId::AiVoice:
         break;  // Voice view is on hold.
     }
+    // Match the touch swipe behaviour to the page just fetched: the
+    // shopping list scrolls on vertical swipes, the Homebox item view
+    // scrolls on vertical swipes and goes back on a horizontal
+    // left-to-right one, the meal plan steps days on horizontal swipes,
+    // the recipe drill-down pages through on swipes in either direction,
+    // and everything else ignores swipes — vertical swipes never switch
+    // pages on their own; that is the physical Up/Down buttons' job alone.
+    app_event_set_swipe_mode(swipe_mode_for_page(state));
 }
 
 }  // namespace
@@ -214,6 +310,83 @@ esp_err_t handle_tap(Canvas &canvas, AppState &state, int page_x, int page_y)
         render_current_page(canvas, state);
         return refresh_current_page(state);
     }
+    case PageId::Homebox: {
+        int index = -1;
+        const HomeboxHit hit = homebox_hit_test(state, page_x, page_y, index);
+        switch (hit) {
+        case HomeboxHit::Container: {
+            if (index < 0 || index >= state.homebox.container_count) {
+                return ESP_OK;
+            }
+            ESP_LOGI(kTag, "Opening Homebox container '%s'",
+                     state.homebox.containers[index].name);
+            state.homebox.selected_container = index;
+            const esp_err_t result = update_homebox_items(state);
+            if (result != ESP_OK) {
+                // Item fetch failed: fall back to the overview so the
+                // screen always shows something coherent.
+                ESP_LOGW(kTag, "Homebox items unavailable (%s); overview",
+                         esp_err_to_name(result));
+                state.homebox.selected_container = -1;
+                return result;
+            }
+            // The item view scrolls on vertical swipes and goes back on a
+            // horizontal left-to-right swipe.
+            app_event_set_swipe_mode(TouchSwipeMode::ListScrollBack);
+            render_current_page(canvas, state);
+            return refresh_current_page(state);
+        }
+        case HomeboxHit::Item: {
+            if (index < 0 || index >= state.homebox.item_count) {
+                return ESP_OK;
+            }
+            // Tapping a row opens its action overlay; the overlay's buttons
+            // execute the action immediately — there is no separate
+            // confirmation step.
+            ESP_LOGI(kTag, "Homebox action overlay: item '%s'",
+                     state.homebox.items[index].name);
+            state.homebox.overlay_open = true;
+            state.homebox.overlay_item_index = index;
+            render_current_page(canvas, state);
+            return refresh_current_page(state);
+        }
+        case HomeboxHit::OverlayPrimary:
+        case HomeboxHit::OverlayCompanion: {
+            const int item_index = state.homebox.overlay_item_index;
+            state.homebox.overlay_open = false;
+            if (item_index < 0 || item_index >= state.homebox.item_count) {
+                render_current_page(canvas, state);
+                return ESP_OK;
+            }
+            // quantity > 1 offers a decrease, otherwise a deletion; the
+            // companion band additionally puts the item on the Koffan
+            // shopping list.
+            const int quantity = state.homebox.items[item_index].quantity;
+            const bool decrease = quantity > 1;
+            const bool add_zettel = hit == HomeboxHit::OverlayCompanion;
+            const esp_err_t result =
+                homebox_apply_action(state, item_index, decrease, add_zettel);
+            if (result != ESP_OK) {
+                ESP_LOGW(kTag, "Homebox action failed (%s)",
+                         esp_err_to_name(result));
+                render_current_page(canvas, state);
+                return result;
+            }
+            // A deletion may have shrunk the list below the scroll offset;
+            // keep the window on screen.
+            clamp_homebox_item_scroll(state);
+            render_current_page(canvas, state);
+            return refresh_current_page(state);
+        }
+        case HomeboxHit::OverlayCancel:
+            state.homebox.overlay_open = false;
+            render_current_page(canvas, state);
+            return refresh_current_page(state);
+        case HomeboxHit::None:
+            break;
+        }
+        return ESP_OK;
+    }
     case PageId::AiVoice:
         break;  // no tap actions yet
     }
@@ -234,38 +407,37 @@ esp_err_t handle_app_event(Canvas &canvas,
         return handle_tap(canvas, state, tap_x, tap_y);
     }
     case AppEvent::ScrollList: {
-        if (state.current_page != PageId::ShoppingList) {
+        const bool shopping = state.current_page == PageId::ShoppingList;
+        const bool homebox_items =
+            state.current_page == PageId::Homebox &&
+            !homebox_overview_shown(state) &&
+            !state.homebox.overlay_open;  // no scrolling behind overlay
+        if (!shopping && !homebox_items) {
             return ESP_OK;  // stale scroll from a previous page
         }
         const int rows = app_event_take_scroll();
         if (rows == 0) {
             return ESP_OK;
         }
-        // Regroup unticked-first at this navigation breakpoint: tapping alone
-        // never re-orders the list (see handle_tap), so the reordering is
-        // deferred until the user scrolls or switches/redraws the page.
-        shopping_list_sort_unchecked_first(state);
-        // End-of-list snap: when a swipe toward either end leaves at most one
-        // page (kVisibleRows items) still to scroll to that end, jump straight
-        // to it. Without this the last leg took two swipes ("13 and 3"): the
-        // first moved 13 rows, the second clamped onto the end. Now a swipe
-        // made while <=16 items remain scrolls all of them into view at once.
-        const int before = state.shopping_list_scroll;
-        const int visible = shopping_list_visible_rows();
-        const int max_scroll =
-            state.shopping_list.count > visible
-                ? state.shopping_list.count - visible
-                : 0;
-        if (rows > 0 && max_scroll - before <= visible) {
-            state.shopping_list_scroll = max_scroll;  // snap to the bottom
-        } else if (rows < 0 && before <= visible) {
-            state.shopping_list_scroll = 0;  // snap to the top
-        } else {
-            state.shopping_list_scroll = before + rows;
-            clamp_shopping_list_scroll(state);
+        if (shopping) {
+            // Regroup unticked-first at this navigation breakpoint: tapping
+            // alone never re-orders the list (see handle_tap), so the
+            // reordering is deferred until the user scrolls or switches/
+            // redraws the page.
+            shopping_list_sort_unchecked_first(state);
         }
-        ESP_LOGI(kTag, "Scroll %+d rows -> first visible row %d", rows,
-                 state.shopping_list_scroll);
+        int &scroll =
+            shopping ? state.shopping_list_scroll : state.homebox.item_scroll;
+        const int count = shopping ? state.shopping_list.count
+                                   : state.homebox.item_count;
+        const int visible = shopping ? shopping_list_visible_rows()
+                                     : homebox_visible_rows();
+        // End-of-list snap (see scroll_offset_with_snap): a swipe made while
+        // at most one visible page remains to scroll to that end jumps
+        // straight onto the end instead of needing a second swipe.
+        scroll = scroll_offset_with_snap(scroll, rows, count, visible);
+        ESP_LOGI(kTag, "Scroll %+d rows on %s -> first visible row %d", rows,
+                 shopping ? "shopping list" : "Homebox items", scroll);
         render_current_page(canvas, state);
         return refresh_current_page(state);
     }
@@ -298,14 +470,25 @@ esp_err_t handle_app_event(Canvas &canvas,
         total += app_event_take_recipe_burst();
         // Drill-down pages run 0 (ingredients) .. step_count (last step).
         const int last_page = state.recipe.step_count;
-        int page = state.recipe.current_page + total;
-        if (page < 0) {
-            page = 0;
-        }
+        const int from_page = state.recipe.current_page;
+        int page = from_page + total;
         if (page > last_page) {
             page = last_page;
         }
-        if (page == state.recipe.current_page) {
+        if (page < 0) {
+            if (from_page == 0) {
+                // Swiped back past the first drill-down page: the universal
+                // left-to-right "back" gesture exits the recipe and rejoins
+                // the meal plan. The day data is cached, so this stays fast.
+                ESP_LOGI(kTag, "Recipe left via back swipe; meal plan");
+                state.current_page = PageId::MealPlan;
+                fetch_current_page_data(state);
+                render_current_page(canvas, state);
+                return refresh_current_page(state);
+            }
+            page = 0;
+        }
+        if (page == from_page) {
             return ESP_OK;  // already at an end; nothing changed
         }
         state.recipe.current_page = page;
@@ -313,6 +496,28 @@ esp_err_t handle_app_event(Canvas &canvas,
         render_current_page(canvas, state);
         return refresh_current_page(state);
     }
+    case AppEvent::SwipeBack: {
+        // Horizontal left-to-right swipe: the page-appropriate "back"
+        // gesture, undoing one level at a time. Currently only the Homebox
+        // page defines one (overlay -> item view -> overview); every other
+        // page ignores it — the recipe drill-down handles its back-swipe
+        // via RecipePrevPage.
+        if (state.current_page == PageId::Homebox) {
+            if (state.homebox.overlay_open) {
+                state.homebox.overlay_open = false;
+                render_current_page(canvas, state);
+                return refresh_current_page(state);
+            }
+            if (!homebox_overview_shown(state)) {
+                state.homebox.selected_container = -1;
+                app_event_set_swipe_mode(TouchSwipeMode::PageSwitch);
+                render_current_page(canvas, state);
+                return refresh_current_page(state);
+            }
+        }
+        return ESP_OK;
+    }
+
     case AppEvent::PreviousPage:
     case AppEvent::NextPage: {
         if (event == AppEvent::PreviousPage) {

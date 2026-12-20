@@ -53,6 +53,27 @@ esp_err_t collect_event(esp_http_client_event_t *evt)
     return ESP_OK;
 }
 
+// Human-readable name of an esp_http_client method, for log lines.
+const char *method_name(esp_http_client_method_t method)
+{
+    switch (method) {
+    case HTTP_METHOD_GET:
+        return "GET";
+    case HTTP_METHOD_POST:
+        return "POST";
+    case HTTP_METHOD_PUT:
+        return "PUT";
+    case HTTP_METHOD_DELETE:
+        return "DELETE";
+    case HTTP_METHOD_HEAD:
+        return "HEAD";
+    case HTTP_METHOD_PATCH:
+        return "PATCH";
+    default:
+        return "?";
+    }
+}
+
 }  // namespace
 
 static esp_err_t do_request(const char *url,
@@ -99,8 +120,8 @@ static esp_err_t do_request(const char *url,
     esp_err_t err = esp_http_client_perform(client);
     const int status = esp_http_client_get_status_code(client);
     ESP_LOGI(kTag, "%s %s -> %s (status=%d, body=%u bytes)",
-             method == HTTP_METHOD_GET ? "GET" : "POST",
-             url, esp_err_to_name(err), status, (unsigned)ctx.len);
+             method_name(method), url, esp_err_to_name(err), status,
+             (unsigned)ctx.len);
 
     if (err == ESP_OK) {
         result->status = status;
@@ -108,6 +129,10 @@ static esp_err_t do_request(const char *url,
             result->body = ctx.body;
             result->size = ctx.len;
             ctx.body = nullptr;  // ownership transferred to the caller
+        } else if (method != HTTP_METHOD_GET) {
+            // An empty body is legitimate for mutations (e.g. Homebox's
+            // DELETE answering 204); keep ESP_OK. GETs are expected to
+            // carry a payload, so an empty one stays an error.
         } else {
             err = ESP_ERR_INVALID_RESPONSE;
         }
@@ -138,6 +163,21 @@ esp_err_t http_post(const char *url,
                     HttpResult *result)
 {
     return do_request(url, bearer_token, HTTP_METHOD_POST, post_body, result);
+}
+
+esp_err_t http_patch(const char *url,
+                      const char *bearer_token,
+                      const char *post_body,
+                      HttpResult *result)
+{
+    return do_request(url, bearer_token, HTTP_METHOD_PATCH, post_body, result);
+}
+
+esp_err_t http_delete(const char *url,
+                       const char *bearer_token,
+                       HttpResult *result)
+{
+    return do_request(url, bearer_token, HTTP_METHOD_DELETE, nullptr, result);
 }
 
 esp_err_t http_get_json(const char *url,

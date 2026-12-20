@@ -14,6 +14,8 @@ enum class AppEvent {
     NextDay,
     RecipePrevPage,    // recipe drill-down: swipe back (left / up)
     RecipeNextPage,    // recipe drill-down: swipe forward (right / down)
+    SwipeBack,         // horizontal left-to-right swipe: the page-appropriate
+                       // "back" gesture (Homebox item view -> overview)
     OrientationChanged,
     ClockMinuteTick,
     EnterDeepSleep,
@@ -21,10 +23,12 @@ enum class AppEvent {
 
 // How the touch layer should treat swipe gestures on the current page.
 enum class TouchSwipeMode {
-    PageSwitch,  // vertical swipes are ignored (pages change via buttons)
-    ListScroll,  // vertical swipe scrolls the shopping list
-    DayNav,      // horizontal swipe steps the meal-plan day
-    RecipeNav,   // swipes step through the recipe drill-down pages
+    PageSwitch,     // vertical swipes are ignored (pages change via buttons)
+    ListScroll,     // vertical swipe scrolls the shopping list
+    ListScrollBack, // vertical swipe scrolls; a horizontal left-to-right
+                    // swipe is the "back" gesture (SwipeBack event)
+    DayNav,         // horizontal swipe steps the meal-plan day
+    RecipeNav,      // swipes step through the recipe drill-down pages
 };
 
 esp_err_t app_event_init();

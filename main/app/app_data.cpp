@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <strings.h>
 
 #include "config.h"
 #include "esp_log.h"
@@ -402,6 +403,41 @@ esp_err_t koffan_toggle_item(int item_id)
     return err;
 }
 
+esp_err_t koffan_create_item(const char *name, int quantity)
+{
+    if (name == nullptr) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    // JSON-escape the name: only the two characters that can break out of
+    // a JSON string matter here (control characters are not expected in
+    // item names).
+    char escaped[256];
+    size_t e = 0;
+    for (const char *p = name; *p != '\0' && e + 2 < sizeof(escaped); ++p) {
+        if (*p == '"' || *p == '\\') {
+            escaped[e++] = '\\';
+        }
+        escaped[e++] = *p;
+    }
+    escaped[e] = '\0';
+    char body[512];
+    std::snprintf(body, sizeof(body),
+                  "{\"name\":\"%s\",\"quantity\":%d,\"section_id\":1}",
+                  escaped, quantity);
+    HttpResult result = {};
+    const esp_err_t err =
+        http_post(KOFFAN_BASE_URL_MACRO "/api/v1/items", KOFFAN_TOKEN_MACRO,
+                  body, &result);
+    if (result.body != nullptr) {
+        free(result.body);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(kTag, "Create Koffan item '%s' failed: %s", name,
+                 esp_err_to_name(err));
+    }
+    return err;
+}
+
 // ---------------------------------------------------------------------------
 // Mealie
 // ---------------------------------------------------------------------------
@@ -797,4 +833,225 @@ void update_recipe(AppState &state, const char *recipe_id)
     recipe.current_page = 0;
     ESP_LOGI(kTag, "Recipe '%s': %d ingredients, %d steps", recipe.name,
              recipe.ingredient_count, recipe.step_count);
+}
+
+// ---------------------------------------------------------------------------
+// Homebox (inventory view)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Shared response buffer for Homebox fetches (BSS, not the task stack — the
+// main task only has 32 KB of stack, see the s_meal_body note above). 32 KB
+// comfortably holds a container's item list (largest observed: 19 items); the
+// entity tree is tiny.
+constexpr size_t kHomeboxBodySize = 32768;
+char s_homebox_body[kHomeboxBodySize];
+
+}  // namespace
+
+void update_homebox_overview(AppState &state)
+{
+    HomeboxData &hb = state.homebox;
+    hb.container_count = 0;
+
+    const esp_err_t result =
+        http_get_json(HOMEBOX_BASE_URL_MACRO "/api/v1/entities/tree",
+                      HOMEBOX_TOKEN_MACRO, s_homebox_body,
+                      sizeof(s_homebox_body));
+    hb.valid = result == ESP_OK;
+    hb.error = result;
+
+    if (result != ESP_OK) {
+        ESP_LOGW(kTag, "Homebox tree fetch failed: %s",
+                 esp_err_to_name(result));
+        return;
+    }
+
+    // The tree is a bare JSON array of location nodes:
+    // [{"id":...,"name":...,"type":"location","children":[...]}]. Find the
+    // kitchen location by name — its UUID is never hardcoded — and collect
+    // its sub-containers (the boxes). Unassigned items (parent: null) belong
+    // to no location and are deliberately not shown anywhere.
+    const char *body = s_homebox_body;
+    const char *array_start = strchr(body, '[');
+    if (array_start == nullptr) {
+        hb.valid = false;
+        hb.error = ESP_ERR_INVALID_RESPONSE;
+        ESP_LOGW(kTag, "Homebox tree is not a JSON array");
+        return;
+    }
+
+    bool found = false;
+    auto visit_node = [&](const char *start, const char *end) {
+        char name[96];
+        if (!extract_string_field(start, end, "name", name, sizeof(name)) ||
+            strcmp(name, "Küche") != 0) {
+            return true;  // not the kitchen location; keep looking
+        }
+        found = true;
+        std::strncpy(hb.location_name, name, sizeof(hb.location_name) - 1);
+        hb.location_name[sizeof(hb.location_name) - 1] = '\0';
+
+        auto visit_child = [&](const char *cstart, const char *cend) {
+            if (hb.container_count >= HomeboxData::kMaxContainers) {
+                return false;
+            }
+            HomeboxContainer &container = hb.containers[hb.container_count];
+            std::snprintf(container.id, sizeof(container.id), "%s", "");
+            std::snprintf(container.name, sizeof(container.name), "%s", "");
+            if (!extract_string_field(cstart, cend, "id", container.id,
+                                      sizeof(container.id))) {
+                return true;  // node without id — skip it
+            }
+            extract_string_field(cstart, cend, "name", container.name,
+                                 sizeof(container.name));
+            ++hb.container_count;
+            return true;
+        };
+        // The children array lives inside this node's body; walking it with
+        // the shared helper finds the first "children" key in the body.
+        walk_json_array(start, "\"children\"", visit_child);
+        return false;  // first match wins; stop the top-level walk
+    };
+    walk_json_array_at(array_start + 1, visit_node);
+
+    if (!found) {
+        hb.valid = false;
+        hb.error = ESP_ERR_NOT_FOUND;
+        ESP_LOGW(kTag, "Homebox tree has no location named 'Küche'");
+        return;
+    }
+    ESP_LOGI(kTag, "Homebox overview: %d containers under '%s'",
+             hb.container_count, hb.location_name);
+}
+
+esp_err_t update_homebox_items(AppState &state)
+{
+    HomeboxData &hb = state.homebox;
+    hb.item_count = 0;
+    hb.item_scroll = 0;
+
+    if (hb.selected_container < 0 ||
+        hb.selected_container >= hb.container_count) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    const HomeboxContainer &container = hb.containers[hb.selected_container];
+
+    char url[256];
+    std::snprintf(url, sizeof(url), "%s/api/v1/entities?parentIds=%s",
+                  HOMEBOX_BASE_URL_MACRO, container.id);
+    const esp_err_t result =
+        http_get_json(url, HOMEBOX_TOKEN_MACRO, s_homebox_body,
+                      sizeof(s_homebox_body));
+    if (result != ESP_OK) {
+        hb.error = result;
+        ESP_LOGW(kTag, "Homebox items fetch failed for '%s': %s",
+                 container.name, esp_err_to_name(result));
+        return result;
+    }
+
+    // The envelope is {"page":-1,...,"items":[{...},...]}; item objects put
+    // their own id/name/quantity before the nested parent/entityType objects,
+    // so the first-occurrence field scanners pick the right values.
+    auto visit_item = [&](const char *start, const char *end) {
+        if (hb.item_count >= HomeboxData::kMaxItems) {
+            return false;
+        }
+        HomeboxItem &item = hb.items[hb.item_count];
+        std::snprintf(item.id, sizeof(item.id), "%s", "");
+        std::snprintf(item.name, sizeof(item.name), "%s", "");
+        item.quantity = 0;
+        extract_string_field(start, end, "id", item.id, sizeof(item.id));
+        extract_string_field(start, end, "name", item.name,
+                             sizeof(item.name));
+        long quantity = 0;
+        extract_int_field(start, end, "quantity", quantity);
+        item.quantity = quantity > 0 ? static_cast<int>(quantity) : 0;
+        ++hb.item_count;
+        return true;
+    };
+    walk_json_array(s_homebox_body, "\"items\"", visit_item);
+
+    // Sort by name (case-insensitive) — insertion sort, the lists are small
+    // (largest observed: 19 items).
+    for (int i = 1; i < hb.item_count; ++i) {
+        const HomeboxItem key = hb.items[i];
+        int j = i - 1;
+        while (j >= 0 && strcasecmp(hb.items[j].name, key.name) > 0) {
+            hb.items[j + 1] = hb.items[j];
+            --j;
+        }
+        hb.items[j + 1] = key;
+    }
+    ESP_LOGI(kTag, "Homebox items '%s': %d", container.name, hb.item_count);
+    return ESP_OK;
+}
+
+esp_err_t homebox_apply_action(AppState &state, int item_index,
+                               bool decrease, bool add_zettel)
+{
+    HomeboxData &hb = state.homebox;
+    if (item_index < 0 || item_index >= hb.item_count) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    const HomeboxItem &item = hb.items[item_index];
+    // The reference above aliases a slot of the local mirror array, and the
+    // deletion branch shifts that array in place — after the shift, the
+    // referenced slot holds the *next* item. Snapshot the name before any
+    // local mutation can overwrite it (this bug once sent the item below a
+    // deleted one to the shopping list instead of the deleted one).
+    char item_name[96];
+    std::snprintf(item_name, sizeof(item_name), "%s", item.name);
+
+    char url[256];
+    std::snprintf(url, sizeof(url), "%s/api/v1/entities/%s",
+                  HOMEBOX_BASE_URL_MACRO, item.id);
+    HttpResult result = {};
+    esp_err_t err;
+    if (decrease) {
+        // Patch the quantity down by one, never below zero. The UI only
+        // offers this button while quantity > 1, but stay defensive.
+        char body[64];
+        std::snprintf(body, sizeof(body), "{\"quantity\":%d}",
+                      item.quantity > 1 ? item.quantity - 1 : 0);
+        err = http_patch(url, HOMEBOX_TOKEN_MACRO, body, &result);
+    } else {
+        err = http_delete(url, HOMEBOX_TOKEN_MACRO, &result);
+    }
+    if (result.body != nullptr) {
+        free(result.body);
+    }
+    if (err != ESP_OK) {
+        ESP_LOGW(kTag, "Homebox %s '%s' failed: %s",
+                 decrease ? "decrease" : "delete", item.name,
+                 esp_err_to_name(err));
+        return err;
+    }
+
+    // Mirror the accepted change locally; no refetch needed.
+    if (decrease) {
+        hb.items[item_index].quantity =
+            item.quantity > 1 ? item.quantity - 1 : 0;
+    } else {
+        for (int i = item_index; i < hb.item_count - 1; ++i) {
+            hb.items[i] = hb.items[i + 1];
+        }
+        --hb.item_count;
+        if (hb.item_scroll > hb.item_count - 1) {
+            hb.item_scroll = hb.item_count > 0 ? hb.item_count - 1 : 0;
+        }
+    }
+
+    if (add_zettel) {
+        // The companion button also puts the item on the Koffan shopping
+        // list (quantity 1). A Koffan failure is logged but does not roll
+        // back the Homebox change.
+        const esp_err_t koffan_err = koffan_create_item(item_name, 1);
+        if (koffan_err != ESP_OK) {
+            ESP_LOGW(kTag, "Koffan add for '%s' failed: %s", item_name,
+                     esp_err_to_name(koffan_err));
+        }
+    }
+    return ESP_OK;
 }

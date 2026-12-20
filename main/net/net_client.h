@@ -26,6 +26,20 @@ esp_err_t http_post(const char *url,
                     const char *post_body,
                     HttpResult *result);
 
+// PATCH url with optional Bearer token and optional JSON request body.
+// Returns ESP_OK and fills result. The caller must free result.body with
+// free() when non-null.
+esp_err_t http_patch(const char *url,
+                     const char *bearer_token,
+                     const char *post_body,
+                     HttpResult *result);
+
+// DELETE url with optional Bearer token. Returns ESP_OK and fills result.
+// The caller must free result.body with free() when non-null.
+esp_err_t http_delete(const char *url,
+                      const char *bearer_token,
+                      HttpResult *result);
+
 // Convenience: GET and copy the JSON body into a caller-supplied buffer.
 esp_err_t http_get_json(const char *url,
                         const char *bearer_token,

@@ -9,6 +9,7 @@ enum class PageId {
     ShoppingList,   // Koffan shopping list
     MealPlan,       // Mealie meal plan (day view)
     Recipe,         // Mealie recipe detail (drill-down from MealPlan)
+    Homebox,        // Homebox inventory (Küche containers and items)
     AiVoice,        // Open WebUI voice assistant
 };
 
@@ -74,6 +75,48 @@ struct RecipeData {
     esp_err_t error = ESP_ERR_INVALID_STATE;
 };
 
+// A Homebox sub-container (a location used as a box) under the kitchen
+// location. Containers are fetched from the entity tree at runtime and
+// looked up by name — their UUIDs are never hardcoded.
+struct HomeboxContainer {
+    char id[40];  // Homebox UUID
+    char name[96];
+};
+
+// One inventory item inside a Homebox container.
+struct HomeboxItem {
+    char id[40];  // Homebox UUID
+    char name[96];
+    int quantity = 0;
+};
+
+// The Homebox inventory view: an overview of the kitchen location's
+// sub-containers, and the item list of whichever container is open.
+// Tapping an item row opens an action overlay whose buttons execute
+// immediately (quantity decrease / deletion, optionally with a Koffan
+// shopping-list add). Going back from the item view is a horizontal
+// left-to-right swipe (no back button).
+struct HomeboxData {
+    static constexpr int kMaxContainers = 8;
+    static constexpr int kMaxItems = 32;
+
+    char location_name[96];  // the located container's name, e.g. "Küche"
+    HomeboxContainer containers[kMaxContainers];
+    int container_count = 0;
+    // Index of the opened container (-1 = overview shown).
+    int selected_container = -1;
+    HomeboxItem items[kMaxItems];
+    int item_count = 0;
+    // Index of the first visible item row (touch swipe scrolling).
+    int item_scroll = 0;
+    // Action overlay state: opened by tapping an item row; its buttons
+    // execute the action right away (see handle_tap).
+    bool overlay_open = false;
+    int overlay_item_index = -1;
+    bool valid = false;
+    esp_err_t error = ESP_ERR_INVALID_STATE;
+};
+
 struct AppState {
     PageId current_page = PageId::ShoppingList;
     int meal_plan_day_offset = 0;  // 0 = today, -1 = yesterday, etc.
@@ -83,4 +126,5 @@ struct AppState {
     ShoppingListData shopping_list;
     MealPlanData meal_plan;
     RecipeData recipe;
+    HomeboxData homebox;
 };
