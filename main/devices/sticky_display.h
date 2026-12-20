@@ -32,15 +32,16 @@ const char *sticky_display_last_refresh_mode();
 // Transposes the portrait canvas into the panel's landscape layout and sends
 // it to the panel. Canvas coordinates are a normal 480 x 800, top-left-origin
 // portrait system; the 90-degree transpose is handled internally. Uses the
-// adaptive cycle: a 4-level Gray4 full drive every 8th refresh (the only slot
-// that shows anti-aliased glyph edges), fast B/W DU partials in between (see
-// sticky_display.cpp).
+// adaptive cycle: 7 fast B/W DU partials, then one monochrome full drive
+// every 8th refresh to clear accumulated ghosting (see sticky_display.cpp).
+// The display stays pure B/W by design.
 esp_err_t sticky_display_refresh();
 
-// Four-level (Gray4) full drive: renders anti-aliased glyph edges but costs a
-// full-panel drive (~2-3 s). This is the every-8th-refresh slot of the default
-// cycle — the SSD1677's 4-level OTP waveform has no partial form, so AA can
-// only exist on a full drive.
+// Four-level (Gray4) full drive: the only way to show anti-aliased glyph
+// edges on this panel (the SSD1677's 4-level OTP waveform has no partial
+// form, so AA can only exist on a full drive); costs a full-panel drive
+// (~2-3 s). Not part of the default cycle — the field AA proved too subtle,
+// so the cycle keeps pure B/W.
 esp_err_t sticky_display_refresh_gray4();
 
 // Refreshes black-and-white changes made to Canvas since the previous refresh.

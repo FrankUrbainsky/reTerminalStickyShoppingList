@@ -77,17 +77,32 @@ void render_ingredients_page(Canvas &canvas, const AppState &state)
         canvas.draw_rect(kMargin, y, 20, 20, GrayLevel::Black);
         if (state.recipe.ingredient_checked[i]) {
             canvas.fill_rect(kMargin + 4, y + 4, 12, 12, GrayLevel::Black);
+            // Checked-off cooking progress is struck through (unlike the
+            // shopping list's done rows, which stay untouched — see
+            // shopping_list_page.cpp).
+            draw_strikethrough_text(canvas, kMargin + 30, y + 10,
+                                    state.recipe.ingredients[i], 2,
+                                    GrayLevel::Black);
+        } else {
+            canvas.draw_text_vcenter(kMargin + 30, y + 10,
+                                     state.recipe.ingredients[i], 2,
+                                     GrayLevel::Black);
         }
-        canvas.draw_text_vcenter(kMargin + 30, y + 10,
-                                 state.recipe.ingredients[i], 2,
+    }
+    // Book-style foot counter in the same format as the step pages, starting
+    // at 0 ("no step read yet, n to come"). Within the recipe drill-down the
+    // foot counter is the position signal, so the shopping list's scroll dots
+    // are not drawn here. A recipe entered without instructions shows no
+    // counter — the absence is the signal that swiping up goes nowhere.
+    if (state.recipe.step_count > 0) {
+        char footer[32];
+        std::snprintf(footer, sizeof(footer), "Schritt 0/%d",
+                      state.recipe.step_count);
+        const int footer_x =
+            (kPageWidth - canvas.text_width(footer, 2)) / 2;
+        canvas.draw_text_vcenter(footer_x, 776, footer, 2,
                                  GrayLevel::Black);
     }
-    // Bottom markers when the recipe actually has steps to swipe on to:
-    // this page is the top of the drill-down (nothing above it), and a
-    // recipe whose ingredients were entered without instructions has no
-    // bottom markers — the absence is the signal that swiping up goes
-    // nowhere. Same marker language as the shopping list (page.cpp).
-    draw_scroll_dots(canvas, /*top=*/false, state.recipe.step_count > 0);
 }
 
 // Pages 1..step_count: one recipe step per page — heading (Mealie's
@@ -100,6 +115,17 @@ void render_step_page(Canvas &canvas, const AppState &state)
         canvas.draw_text(kMargin, 120, "KEINE DATEN", 2, GrayLevel::Black);
         return;
     }
+    // Progress rule under the title rule: a 3 px band whose filled part is
+    // proportional to the step read. The unfilled track is LightGray — on
+    // the 1-bit fast refreshes it collapses to white (the bar reads as a
+    // floating black rule), on the 4-level drive it shows as a faint
+    // guide line.
+    const int filled = static_cast<int>(
+        static_cast<long>(kContentWidth) * state.recipe.current_page /
+        state.recipe.step_count);
+    canvas.fill_rect(kMargin, 94, kContentWidth, 3, GrayLevel::LightGray);
+    canvas.fill_rect(kMargin, 94, filled, 3, GrayLevel::Black);
+
     int y = 120;
     if (state.recipe.step_titles[step][0] != '\0') {
         y = canvas.draw_text_wrapped(kMargin, y, kContentWidth,
@@ -118,11 +144,6 @@ void render_step_page(Canvas &canvas, const AppState &state)
     const int footer_x =
         (kPageWidth - canvas.text_width(footer, 2)) / 2;
     canvas.draw_text_vcenter(footer_x, 776, footer, 2, GrayLevel::Black);
-    // Position markers, same language as the shopping list (page.cpp): top
-    // = content above (the ingredient page or a previous step — always true
-    // on a step page), bottom = further steps remain to swipe on to.
-    draw_scroll_dots(canvas, state.recipe.current_page > 0,
-                     state.recipe.current_page < state.recipe.step_count);
 }
 
 }  // namespace

@@ -170,11 +170,11 @@ void render_items(Canvas &canvas, const AppState &state)
 
 // Draws a centred action-band label: horizontally centred on the page,
 // vertically centred on the band. The hit test uses the bands' Y extents.
-void draw_band_label(Canvas &canvas, const char *label, int top, int bottom)
+void draw_band_label(Canvas &canvas, const char *label, int top, int bottom,
+                     GrayLevel color)
 {
     const int x = (kPageWidth - canvas.text_width(label, 2)) / 2;
-    canvas.draw_text_vcenter(x, (top + bottom) / 2, label, 2,
-                             GrayLevel::Black);
+    canvas.draw_text_vcenter(x, (top + bottom) / 2, label, 2, color);
 }
 
 // Renders the action overlay on top of the item list: the tapped item's
@@ -187,6 +187,14 @@ void render_overlay(Canvas &canvas, const AppState &state)
     canvas.fill_rect(kOverlayX + 1, kOverlayY + 1, kOverlayW - 2, kOverlayH - 2,
                      GrayLevel::White);
     canvas.draw_rect(kOverlayX, kOverlayY, kOverlayW, kOverlayH,
+                     GrayLevel::Black);
+    // Hairlines between the action bands make the full-width tap targets
+    // visible as a table of choices.
+    canvas.draw_line(kOverlayX, kOverlayBand2Top,
+                     kOverlayX + kOverlayW - 1, kOverlayBand2Top,
+                     GrayLevel::Black);
+    canvas.draw_line(kOverlayX, kOverlayBand3Top,
+                     kOverlayX + kOverlayW - 1, kOverlayBand3Top,
                      GrayLevel::Black);
 
     const HomeboxItem &item = hb.items[hb.overlay_item_index];
@@ -203,11 +211,11 @@ void render_overlay(Canvas &canvas, const AppState &state)
     // additionally puts the item on the Koffan shopping list.
     const bool many = item.quantity > 1;
     draw_band_label(canvas, many ? "-1" : "Löschen", kOverlayBand1Top,
-                    kOverlayBand1Bottom);
+                    kOverlayBand1Bottom, GrayLevel::Black);
     draw_band_label(canvas, many ? "-1+Zettel" : "Löschen+Zettel",
-                    kOverlayBand2Top, kOverlayBand2Bottom);
+                    kOverlayBand2Top, kOverlayBand2Bottom, GrayLevel::Black);
     draw_band_label(canvas, "Abbrechen", kOverlayBand3Top,
-                    kOverlayBand3Bottom);
+                    kOverlayBand3Bottom, GrayLevel::Black);
 }
 
 }  // namespace

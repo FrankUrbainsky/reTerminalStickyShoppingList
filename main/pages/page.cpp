@@ -36,6 +36,20 @@ void draw_scroll_dots(Canvas &canvas, bool top, bool bottom)
     }
 }
 
+void draw_strikethrough_text(Canvas &canvas, int x, int center_y,
+                             const char *text, uint8_t scale,
+                             GrayLevel color)
+{
+    canvas.draw_text_vcenter(x, center_y, text, scale, color);
+    // text_width() includes the trailing inter-glyph spacing, so the strike
+    // ends a couple of pixels past the last glyph's ink — a natural pen
+    // overstroke rather than a clipped one.
+    const int width = canvas.text_width(text, scale);
+    if (width > 1) {
+        canvas.draw_line(x, center_y, x + width - 1, center_y, color);
+    }
+}
+
 void render_current_page(Canvas &canvas, const AppState &state)
 {
     switch (state.current_page) {

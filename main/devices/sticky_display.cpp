@@ -32,22 +32,17 @@ Canvas *s_canvas = nullptr;
 constexpr unsigned kPartialRefreshLimit = 20;
 unsigned s_partial_refresh_count = 0;
 // Refresh cycle: 7 fast monochrome DU partials, then every
-// kFullRefreshEvery-th refresh one 4-level Gray4 full drive (0xD7 OTP
-// waveform) followed immediately by a silent DU partial refresh of the same
-// frame (the settle step: it rails the panel back to hard B/W so the
-// intermediate charge of the 4-level drive cannot smear into later partials).
-// The first refresh after boot is a monochrome full.
+// kFullRefreshEvery-th refresh one monochrome full drive (clears the ghosting
+// that accumulates across a batch of partials). The first refresh after boot
+// is a monochrome full. The display stays pure B/W by design.
 //
-// Why the periodic full is the 4-level Gray4 drive: that is the only waveform
-// on this panel that can show anti-aliased glyph edges. The SSD1677's 4-level
-// OTP waveform has no partial form — master activation redraws the whole
-// panel — while the DU partial waveform is a 1-bit drive that rails every
-// pixel toward black or white. The 7 partials in between are therefore always
-// B/W; the AA exists only on the full-drive slot. If the Gray4/DU mixing ever
-// ghosts badly in the field, the periodic slot can fall back to
-// sticky_display_refresh_monochrome() (the old mono 0xF4 configuration); the
-// all-full 4-level alternative (stable AA on every turn, ~2-3 s per update)
-// is to call sticky_display_refresh_gray4() for every refresh.
+// The 4-level Gray4 drive (sticky_display_refresh_gray4) exists and works —
+// it is the only waveform on this panel that can show anti-aliased glyph
+// edges (the SSD1677's 4-level OTP waveform has no partial form, so AA can
+// only exist on a full drive) — but in the field the AA proved too subtle
+// against the fast B/W partials, so the cycle keeps everything B/W. Calling
+// sticky_display_refresh_gray4() for every refresh re-enables the 4-level
+// look (~2-3 s per update).
 constexpr unsigned kFullRefreshEvery = 8U;
 unsigned s_refreshes_since_full = 0;
 bool s_boot_full_pending = true;
@@ -341,17 +336,7 @@ esp_err_t sticky_display_refresh()
     }
     if (++s_refreshes_since_full >= kFullRefreshEvery) {
         s_refreshes_since_full = 0;
-        const esp_err_t gray4_result = sticky_display_refresh_gray4();
-        if (gray4_result != ESP_OK) {
-            return gray4_result;
-        }
-        ESP_LOGI("sticky_display", "Cycle slot: 4-level Gray4 full + settle partial");
-        // Settle step: follow the 4-level drive with a silent monochrome DU
-        // partial refresh of the same frame. The DU waveform rails every pixel
-        // back toward hard black/white, wiping the intermediate charge the OTP
-        // 4-level drive leaves in the pixel state, so the next batch of
-        // partials starts from a clean B/W baseline (no gray smears).
-        return sticky_display_refresh_partial();
+        return sticky_display_refresh_monochrome();
     }
     return sticky_display_refresh_partial();
 }

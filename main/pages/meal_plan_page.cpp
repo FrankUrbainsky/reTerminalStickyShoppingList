@@ -108,6 +108,14 @@ void meal_plan_page_render(Canvas &canvas, const AppState &state)
         for (int i = 0; i < state.meal_plan.entry_count &&
                       y < kContentBottom; ++i) {
             const MealPlanEntry &entry = state.meal_plan.entries[i];
+            if (i > 0) {
+                // Hairline in the gap above this block: a ruled-list feel
+                // between the meal entries. It sits 12 px above the block's
+                // hit band, so taps on it simply miss (MealPlanHit::None).
+                canvas.draw_line(kMargin, y - kBlockGap / 2,
+                                 kPageWidth - kMargin - 1, y - kBlockGap / 2,
+                                 GrayLevel::Black);
+            }
             const int band = s_entry_band_count;
             if (band < kMaxEntryBands) {
                 s_entry_band_tops[band] = y;

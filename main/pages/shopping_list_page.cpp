@@ -42,6 +42,10 @@ void shopping_list_page_render(Canvas &canvas, const AppState &state)
             if (item.completed) {
                 canvas.fill_rect(box_x + 4, y + 4, 12, 12, GrayLevel::Black);
             }
+            // Completed rows keep the same fully legible ink as open rows
+            // (the filled checkbox is the done-state marker): completed
+            // items will double as a one-click re-add catalogue for
+            // future-meal ingredients, so nothing may hinder reading them.
             canvas.draw_text_vcenter(70, y + 10, item.name, 2,
                                      GrayLevel::Black);
             y += kRowHeight;
