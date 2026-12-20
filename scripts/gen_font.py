@@ -34,7 +34,9 @@ HEADROOM = 8
 
 # Character set: printable ASCII, Latin-1 Supplement (covers ä ö ü ß ÿ and
 # most western European characters), plus a few typographic marks common in
-# German text.
+# German text, plus the digit blocks Mealie uses for formatted quantities
+# (¹⁄₂-style fractions arrive as superscript/subscript digits, e.g. the
+# subscript ₂ in "¹/₂ Zwiebel" — without these they render as "?").
 CHARS = (
     list(range(0x20, 0x7F))          # ASCII printable
     + list(range(0xA0, 0x100))       # Latin-1 Supplement
@@ -46,6 +48,13 @@ CHARS = (
     + [0x2013, 0x2014]               # – —
     + [0x2026]                       # …
     + [0x2022]                       # •
+    + list(range(0x2080, 0x208A))     # ₀₁₂₃₄₅₆₇₈₉ subscript digits
+    + [0x2070] + list(range(0x2074, 0x207A))
+                                      # ⁰ ⁴⁵⁶⁷⁸⁹ superscript digits
+                                      # (¹²³ are U+00B9/B2/B3, already in
+                                      #  Latin-1 above)
+    + [0x2044]                       # ⁄ fraction slash
+    + list(range(0x2150, 0x2160))     # ⅐…⅞ vulgar fractions
 )
 
 

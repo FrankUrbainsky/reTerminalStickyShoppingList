@@ -49,28 +49,10 @@ void shopping_list_page_render(Canvas &canvas, const AppState &state)
 
         // Scroll-direction markers: three centred solid dots when the list
         // continues beyond the visible window (top: scroll up available,
-        // bottom: scroll down available). Drawn as blocks, not text: the
-        // font's period glyph is a 1x2 px speck and its dy=12 offset makes
-        // draw_text's y argument misleading for markers.
-        constexpr int kDotSize = 8;
-        constexpr int kDotGap = 8;
-        const int dots_width = 3 * kDotSize + 2 * kDotGap;
-        const int dots_x =
-            (static_cast<int>(canvas.width()) - dots_width) / 2;
-        const int dot_ys[2] = {101, 755};  // top: under the title rule;
-                                            // bottom: under the last row.
-        if (scroll > 0) {
-            for (int d = 0; d < 3; ++d) {
-                canvas.fill_rect(dots_x + d * (kDotSize + kDotGap), dot_ys[0],
-                                kDotSize, kDotSize, GrayLevel::Black);
-            }
-        }
-        if (scroll + kVisibleRows < state.shopping_list.count) {
-            for (int d = 0; d < 3; ++d) {
-                canvas.fill_rect(dots_x + d * (kDotSize + kDotGap), dot_ys[1],
-                                kDotSize, kDotSize, GrayLevel::Black);
-            }
-        }
+        // bottom: scroll down available). Geometry lives in page.cpp so the
+        // recipe drill-down pages use the exact same markers.
+        draw_scroll_dots(canvas, scroll > 0,
+                         scroll + kVisibleRows < state.shopping_list.count);
     }
 }
 

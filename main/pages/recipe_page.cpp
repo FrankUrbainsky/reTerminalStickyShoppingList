@@ -3,6 +3,8 @@
 #include <cstdio>
 #include <cstring>
 
+#include "page.h"
+
 namespace {
 
 // Row geometry of the ingredient page. Deliberately mirrors the shopping
@@ -80,6 +82,12 @@ void render_ingredients_page(Canvas &canvas, const AppState &state)
                                  state.recipe.ingredients[i], 2,
                                  GrayLevel::Black);
     }
+    // Bottom markers when the recipe actually has steps to swipe on to:
+    // this page is the top of the drill-down (nothing above it), and a
+    // recipe whose ingredients were entered without instructions has no
+    // bottom markers — the absence is the signal that swiping up goes
+    // nowhere. Same marker language as the shopping list (page.cpp).
+    draw_scroll_dots(canvas, /*top=*/false, state.recipe.step_count > 0);
 }
 
 // Pages 1..step_count: one recipe step per page — heading (Mealie's
@@ -110,6 +118,11 @@ void render_step_page(Canvas &canvas, const AppState &state)
     const int footer_x =
         (kPageWidth - canvas.text_width(footer, 2)) / 2;
     canvas.draw_text_vcenter(footer_x, 776, footer, 2, GrayLevel::Black);
+    // Position markers, same language as the shopping list (page.cpp): top
+    // = content above (the ingredient page or a previous step — always true
+    // on a step page), bottom = further steps remain to swipe on to.
+    draw_scroll_dots(canvas, state.recipe.current_page > 0,
+                     state.recipe.current_page < state.recipe.step_count);
 }
 
 }  // namespace
