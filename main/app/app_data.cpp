@@ -1,9 +1,14 @@
 #include "app_data.h"
 
+#include <cstdarg>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
+#include <cmath>
 #include <strings.h>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 
 #include "config.h"
 #include "esp_heap_caps.h"
@@ -1068,6 +1073,106 @@ namespace {
 // second is the floor for a meaningful utterance.
 constexpr size_t kMinCaptureBytes = 16000;
 
+// Temporary debug (2026-12-21): dump every captured WAV over serial as
+// base64 so the audio can be pulled off the device and analysed — the
+// STT server ignores the language form field and auto-detects, and a
+// real-voice capture came back as English gibberish while clean TTS
+// audio transcribed correctly. The dump tells us whether the PDM
+// capture itself is healthy (rate, level, spectrum). Set false to
+// silence; ~150 KB of base64 per recording at 115200 baud ≈ 15 s.
+constexpr bool kDumpCapturedAudio = false;
+
+// Minimal base64 encoder (RFC 4648) for the debug dump; avoids pulling
+// the mbedtls component into the main component's requirements just for
+// this. Writes NUL-terminated output of at least 4*ceil(len/3)+1 bytes.
+void base64_encode_local(char *out, const uint8_t *data, size_t len)
+{
+    static const char kAlphabet[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    size_t o = 0;
+    for (size_t i = 0; i < len; i += 3) {
+        const uint32_t v = (static_cast<uint32_t>(data[i]) << 16) |
+                           ((i + 1 < len ? static_cast<uint32_t>(data[i + 1])
+                                          : 0u) << 8) |
+                           (i + 2 < len ? static_cast<uint32_t>(data[i + 2])
+                                         : 0u);
+        out[o++] = kAlphabet[(v >> 18) & 0x3F];
+        out[o++] = kAlphabet[(v >> 12) & 0x3F];
+        out[o++] = i + 1 < len ? kAlphabet[(v >> 6) & 0x3F] : '=';
+        out[o++] = i + 2 < len ? kAlphabet[v & 0x3F] : '=';
+    }
+    out[o] = '\0';
+}
+
+void dump_audio_base64(const uint8_t *data, size_t len)
+{
+    if (!kDumpCapturedAudio || len == 0) {
+        return;
+    }
+    const size_t b64_len = 4 * ((len + 2) / 3);
+    char *b64 = static_cast<char *>(malloc(b64_len + 1));
+    if (b64 == nullptr) {
+        ESP_LOGW(kTag, "audio dump: no memory for base64 (%u bytes)",
+                 static_cast<unsigned>(b64_len));
+        return;
+    }
+    base64_encode_local(b64, data, len);
+    // 384 bytes per line -> 512 base64 chars, safely under the log
+    // line limit; the UART VFS blocks when its ring buffer is full, so
+    // the monitor side provides natural flow control.
+    constexpr size_t kChunk = 384;
+    size_t chunk_idx = 0;
+    for (size_t off = 0; off < b64_len; off += kChunk, ++chunk_idx) {
+        const size_t n = (b64_len - off) < kChunk ? (b64_len - off)
+                                                  : kChunk;
+        char line[kChunk + 1];
+        memcpy(line, b64 + off, n);
+        line[n] = '\0';
+        ESP_LOGI("mic_dump", "%s", line);
+        // Yield to the idle task every ~8 KB: without this the main
+        // task starves IDLE0 for the whole ~20 s dump and the task
+        // watchdog aborts the device (observed 2026-12-21: two
+        // consecutive WDT resets during the dump).
+        if ((chunk_idx % 21) == 20) {
+            vTaskDelay(pdMS_TO_TICKS(1));
+        }
+    }
+    free(b64);
+}
+
+// Level statistics for a raw 16-bit mono PCM buffer: RMS, peak and the
+// count of samples at full scale. A healthy speaking voice sits around
+// -20 dBFS RMS (≈ 3000 of 32767); constant full-scale peaks mean the
+// mic/analog path clips.
+void log_audio_stats(const char *tag, const uint8_t *pcm, size_t len)
+{
+    const size_t n = len / sizeof(int16_t);
+    if (n == 0) {
+        return;
+    }
+    const int16_t *s = reinterpret_cast<const int16_t *>(pcm);
+    int64_t sum_sq = 0;
+    int32_t peak = 0;
+    size_t clipped = 0;
+    for (size_t i = 0; i < n; ++i) {
+        const int32_t v = s[i];
+        const int32_t av = v < 0 ? -v : v;
+        if (av > peak) {
+            peak = av;
+        }
+        if (av >= 32700) {
+            clipped++;
+        }
+        sum_sq += static_cast<int64_t>(v) * v;
+    }
+    const double rms = sqrt(static_cast<double>(sum_sq) / n);
+    ESP_LOGI(tag, "audio stats: %u samples (%.2f s), rms=%.0f, peak=%d, "
+                  "clipped=%u",
+             static_cast<unsigned>(n),
+             static_cast<double>(len) / 32000.0, rms,
+             static_cast<int>(peak), static_cast<unsigned>(clipped));
+}
+
 // Network budgets: the STT service transcribes quickly, but the LLM
 // completion can take a while — and must never be mistaken for a hung
 // connection by the 15 s default.
@@ -1181,12 +1286,66 @@ void truncate_utf8(char *s, size_t max_bytes)
     memcpy(s + cut, "…", 4);  // U+2026 HORIZONTAL ELLIPSIS
 }
 
+// Rolling conversation history so follow-up questions see previous
+// turns: six messages (three user/assistant exchanges), oldest turns
+// fall off the front. RAM-resident only — deep sleep and reboots start
+// a fresh conversation, which is the desired behavior for a kitchen
+// terminal that sleeps after 10 idle minutes.
+constexpr size_t kHistoryMaxMessages = 6;
+constexpr size_t kHistoryMsgBytes = 512;
+struct AiHistoryMsg {
+    char role[12];
+    char content[kHistoryMsgBytes];
+};
+AiHistoryMsg s_ai_history[kHistoryMaxMessages];
+size_t s_ai_history_count = 0;
+
+// Appends formatted text at offset `off` in buf, never writing past
+// cap - 1 bytes so the buffer stays NUL-terminated. Returns the new
+// logical offset, clamped to the usable size.
+size_t append_clamped(char *buf, size_t off, size_t cap,
+                      const char *fmt, ...)
+{
+    if (off + 1 >= cap) {
+        return off;
+    }
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = std::vsnprintf(buf + off, cap - off, fmt, ap);
+    va_end(ap);
+    if (n < 0) {
+        return off;
+    }
+    const size_t next = off + static_cast<size_t>(n);
+    return next > cap - 1 ? cap - 1 : next;
+}
+
+// Records one conversation turn; when the buffer is full the oldest
+// message is dropped and everything shifts down by one.
+void ai_history_append(const char *role, const char *content)
+{
+    if (s_ai_history_count == kHistoryMaxMessages) {
+        memmove(s_ai_history, s_ai_history + 1,
+                (kHistoryMaxMessages - 1) * sizeof(s_ai_history[0]));
+        s_ai_history_count = kHistoryMaxMessages - 1;
+    }
+    AiHistoryMsg &msg = s_ai_history[s_ai_history_count];
+    strncpy(msg.role, role, sizeof(msg.role) - 1);
+    msg.role[sizeof(msg.role) - 1] = '\0';
+    strncpy(msg.content, content, kHistoryMsgBytes - 1);
+    msg.content[kHistoryMsgBytes - 1] = '\0';
+    truncate_utf8(msg.content, kHistoryMsgBytes);
+    ++s_ai_history_count;
+}
+
 // Static buffers for the round trip: the escaped user message and the LLM
 // request body run into kilobytes; keep them out of the task stack.
 char s_ai_user_msg[AiVoiceData::kMaxTranscription * 3 + 64];
-char s_ai_llm_body[AiVoiceData::kMaxTranscription * 3 + 1024];
+char s_ai_llm_body[AiVoiceData::kMaxTranscription * 3 *
+                       (kHistoryMaxMessages + 1) + 2048];
 char s_ai_stt_text[AiVoiceData::kMaxTranscription];
 char s_ai_llm_content[AiVoiceData::kMaxResponse * 2];
+char s_ai_hist_esc[kHistoryMsgBytes * 3 + 8];
 
 }  // namespace
 
@@ -1235,6 +1394,8 @@ esp_err_t ai_voice_process(AppState &state)
     }
     write_wav_header(wav, pcm_len);
     memcpy(wav + 44, pcm, pcm_len);
+    log_audio_stats(kTag, pcm, pcm_len);
+    dump_audio_base64(wav, wav_len);
     free(pcm);
 
     // 3. Speech-to-text. The service is an OpenAI-compatible
@@ -1282,16 +1443,33 @@ esp_err_t ai_voice_process(AppState &state)
         return ai.error;
     }
 
-    // 4. LLM completion. The model tag must match the one already
-    //    resident on the server so Ollama reuses it instead of loading a
-    //    second copy (see References/Ollama API in the vault).
+    // 4. LLM completion. Send [system, ...history, user] so follow-up
+    //    questions carry the previous turns. The model tag must match the
+    //    one already resident on the server so Ollama reuses it instead of
+    //    loading a second copy (see References/Ollama API in the vault).
     json_escape_into(ai.transcription, s_ai_user_msg,
                      sizeof(s_ai_user_msg));
-    std::snprintf(s_ai_llm_body, sizeof(s_ai_llm_body),
-                  "{\"model\":\"%s\",\"stream\":false,"
-                  "\"messages\":[{\"role\":\"system\",\"content\":\"%s\"},"
-                  "{\"role\":\"user\",\"content\":\"%s\"}]}",
-                  OLLAMA_MODEL_MACRO, kAiSystemPrompt, s_ai_user_msg);
+    size_t off = 0;
+    off = append_clamped(s_ai_llm_body, off, sizeof(s_ai_llm_body),
+                         "{\"model\":\"%s\",\"stream\":false,"
+                         "\"messages\":[",
+                         OLLAMA_MODEL_MACRO);
+    off = append_clamped(s_ai_llm_body, off, sizeof(s_ai_llm_body),
+                         "{\"role\":\"system\",\"content\":\"%s\"},",
+                         kAiSystemPrompt);
+    for (size_t i = 0; i < s_ai_history_count; ++i) {
+        json_escape_into(s_ai_history[i].content, s_ai_hist_esc,
+                         sizeof(s_ai_hist_esc));
+        off = append_clamped(s_ai_llm_body, off, sizeof(s_ai_llm_body),
+                             "{\"role\":\"%s\",\"content\":\"%s\"},",
+                             s_ai_history[i].role, s_ai_hist_esc);
+    }
+    off = append_clamped(s_ai_llm_body, off, sizeof(s_ai_llm_body),
+                         "{\"role\":\"user\",\"content\":\"%s\"}]}",
+                         s_ai_user_msg);
+    ESP_LOGI(kTag, "llm request: %u history message(s), body %u bytes",
+             static_cast<unsigned>(s_ai_history_count),
+             static_cast<unsigned>(off));
 
     HttpResult llm = {};
     err = http_post_timeout(OLLAMA_BASE_URL_MACRO "/api/chat",
@@ -1324,6 +1502,13 @@ esp_err_t ai_voice_process(AppState &state)
 
     strncpy(ai.response, s_ai_llm_content, AiVoiceData::kMaxResponse - 1);
     truncate_utf8(ai.response, kResponseScreenBytes);
+
+    // 6. Remember this turn so follow-up questions carry the context.
+    ai_history_append("user", ai.transcription);
+    ai_history_append("assistant", s_ai_llm_content);
+    ESP_LOGI(kTag, "history now holds %u message(s)",
+             static_cast<unsigned>(s_ai_history_count));
+
     ai.status = AiVoiceStatus::Ready;
     ESP_LOGI(kTag, "AI response ready (%u bytes)",
              static_cast<unsigned>(strlen(ai.response)));

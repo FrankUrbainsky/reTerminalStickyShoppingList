@@ -226,7 +226,16 @@ esp_err_t sticky_mic_stop(uint8_t **pcm, size_t *pcm_len)
     // Tear the channel down with the session: the mic keeps producing
     // samples while nobody reads, so a fresh DMA ring per recording keeps
     // stale quiet-period audio from leaking into the next capture.
+    // The driver refuses to delete a channel that is still enabled
+    // (ESP_ERR_INVALID_STATE), and a failed delete would leak the channel
+    // in RUNNING state, occupying the controller and breaking the next
+    // session's init — so disable first, then delete.
     if (s_chan != nullptr) {
+        const esp_err_t dis_err = i2s_channel_disable(s_chan);
+        if (dis_err != ESP_OK) {
+            ESP_LOGW(kTag, "i2s_channel_disable failed: %s",
+                     esp_err_to_name(dis_err));
+        }
         const esp_err_t del_err = i2s_del_channel(s_chan);
         if (del_err != ESP_OK) {
             ESP_LOGW(kTag, "i2s_del_channel failed: %s",
