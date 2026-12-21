@@ -31,6 +31,8 @@ enum class TouchSwipeMode {
                     // swipe is the "back" gesture (SwipeBack event)
     DayNav,         // horizontal swipe steps the meal-plan day
     RecipeNav,      // swipes step through the recipe drill-down pages
+    BackNav,        // any horizontal swipe is the "back" gesture
+                    // (SwipeBack event); vertical swipes ignored
 };
 
 esp_err_t app_event_init();

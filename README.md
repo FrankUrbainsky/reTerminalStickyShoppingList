@@ -78,7 +78,9 @@ scripts/flash-run.sh 20    # capture_seconds; logs in /tmp/opencode/
 - **Shopping list**: tap an item to toggle it in Koffan.
 - **AI voice**: press and hold OK/power ("NEHME AUF …"), speak, release. Recordings
   under 1 s are dropped silently and restore the previous view. While the answer is
-  being generated the panel shows only the thinker icon. The assistant can add items
+  being generated the panel shows only the thinker icon. To leave the response view,
+  tap OK/power or swipe horizontally in either direction — both restore the view the
+  session opened from. The assistant can add items
   to the shopping list — checking the Homebox inventory first and asking Ja/Nein
   before duplicating a stocked item — and search the inventory.
 - **Deep sleep** after 10 min idle (30 min on recipe/AI pages); the power button

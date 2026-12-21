@@ -337,7 +337,8 @@ void fetch_homebox_page(AppState &state)
 // How the touch layer should treat swipes on the current page. The Homebox
 // mode depends on the sub-view: the overview's few rows always fit on
 // screen, so swipes are ignored there; the item view scrolls vertically and
-// treats a horizontal left-to-right swipe as "back".
+// treats a horizontal left-to-right swipe as "back". The AI voice response
+// view goes back on any horizontal swipe (it has no other swipe gesture).
 TouchSwipeMode swipe_mode_for_page(const AppState &state)
 {
     switch (state.current_page) {
@@ -351,9 +352,23 @@ TouchSwipeMode swipe_mode_for_page(const AppState &state)
         return homebox_overview_shown(state) ? TouchSwipeMode::PageSwitch
                                               : TouchSwipeMode::ListScrollBack;
     case PageId::AiVoice:
-        return TouchSwipeMode::PageSwitch;
+        return TouchSwipeMode::BackNav;
     }
     return TouchSwipeMode::PageSwitch;
+}
+
+// Leave the AI voice view and restore the view the session opened from.
+// Both exit gestures on the response screen use this: the OK/power button
+// (RefreshPage) and a horizontal swipe (SwipeBack). Mirrors the silent
+// restore the sub-second-capture drop and the cancelled round trip do.
+void exit_ai_voice_view(Canvas &canvas, AppState &state)
+{
+    state.ai_voice.status = AiVoiceStatus::Idle;
+    state.ai_voice.error = ESP_OK;
+    state.current_page = state.ai_voice.return_page;
+    app_idle_set_timeout_ms(idle_timeout_ms_for(state));
+    app_event_set_swipe_mode(swipe_mode_for_page(state));
+    render_current_page(canvas, state);
 }
 
 // Fetch whatever data the selected page needs to display. force_refresh is
@@ -389,8 +404,9 @@ void fetch_current_page_data(AppState &state, bool force_refresh = false)
     // scrolls on vertical swipes and goes back on a horizontal
     // left-to-right one, the meal plan steps days on horizontal swipes,
     // the recipe drill-down pages through on swipes in either direction,
-    // and everything else ignores swipes — vertical swipes never switch
-    // pages on their own; that is the physical Up/Down buttons' job alone.
+    // and the AI voice response view goes back on any horizontal swipe.
+    // Vertical swipes never switch pages on their own; that is the
+    // physical Up/Down buttons' job alone.
     app_event_set_swipe_mode(swipe_mode_for_page(state));
 }
 
@@ -719,11 +735,16 @@ esp_err_t handle_app_event(Canvas &canvas,
         return refresh_current_page(state);
     }
     case AppEvent::SwipeBack: {
-        // Horizontal left-to-right swipe: the page-appropriate "back"
-        // gesture, undoing one level at a time. Currently only the Homebox
-        // page defines one (overlay -> item view -> overview); every other
-        // page ignores it — the recipe drill-down handles its back-swipe
-        // via RecipePrevPage.
+        // Horizontal swipe: the page-appropriate "back" gesture, undoing
+        // one level at a time. The AI voice response view leaves via any
+        // horizontal swipe (BackNav mode); the Homebox page unwinds
+        // overlay -> item view -> overview on its left-to-right swipe;
+        // every other page ignores the event — the recipe drill-down
+        // handles its back-swipe via RecipePrevPage.
+        if (state.current_page == PageId::AiVoice) {
+            exit_ai_voice_view(canvas, state);
+            return refresh_current_page(state);
+        }
         if (state.current_page == PageId::Homebox) {
             if (state.homebox.stock_confirm_open) {
                 // Back-swipe declines the pending voice add, like the
@@ -761,6 +782,14 @@ esp_err_t handle_app_event(Canvas &canvas,
         return result;
     }
     case AppEvent::RefreshPage:
+        // OK/power single-click on the AI voice response view: leave it
+        // and restore the view the session opened from. (A long press is
+        // a separate event, AiVoiceRequest, and still starts a recording
+        // from any page.) Elsewhere the button force-refreshes the page.
+        if (state.current_page == PageId::AiVoice) {
+            exit_ai_voice_view(canvas, state);
+            return refresh_current_page(state);
+        }
         fetch_current_page_data(state, /*force_refresh=*/true);
         render_current_page(canvas, state);
         return refresh_current_page(state);

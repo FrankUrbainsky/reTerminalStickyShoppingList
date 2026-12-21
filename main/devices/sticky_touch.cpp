@@ -253,6 +253,19 @@ void touch_task(void *)
                         ESP_LOGW(kTag, "App event queue is full");
                     }
                 }
+            } else if (horizontal_swipe &&
+                       mode == TouchSwipeMode::BackNav) {
+                // AI voice response view: any horizontal swipe goes back
+                // to the view the session opened from. Unlike ListScrollBack
+                // both directions count — this page has no "next" swipe to
+                // tell apart from a back swipe, so accepting either avoids
+                // guessing which way the user swipes.
+                ESP_LOGI(kTag,
+                         "Back swipe: (%u,%u) -> (%u,%u)",
+                         s_start_x, s_start_y, s_last_x, s_last_y);
+                if (!app_event_post(AppEvent::SwipeBack)) {
+                    ESP_LOGW(kTag, "App event queue is full");
+                }
             } else if (classify_tap()) {
                 ESP_LOGI(kTag, "Tap at page (%u,%u) panel=(%u,%u)",
                          s_last_x, s_last_y, s_panel_x, s_panel_y);
