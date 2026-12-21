@@ -110,6 +110,24 @@ struct HomeboxData {
     int item_count = 0;
     // Index of the first visible item row (touch swipe scrolling).
     int item_scroll = 0;
+    // Entity ids matched by the last AI inventory search (up to
+    // kMaxSearchIds). The item view inverts the rows whose id is in this
+    // set, so the highlight follows the server's actual matches (which
+    // may have hit name, description, or another field). Filled afresh
+    // by each search_inventory / add_to_list action; cleared when a
+    // container is opened by touch.
+    static constexpr int kMaxSearchIds = 8;
+    char search_ids[kMaxSearchIds][40];
+    int search_id_count = 0;
+    // Pending voice-driven stock confirmation: an add_to_list action
+    // found the article in a kitchen container, so the item view shows
+    // the matched rows highlighted (search_ids) plus a bottom sheet
+    // asking whether to add it to the shopping list anyway. The Koffan
+    // add happens only on the Ja band. Cleared by either band, a back
+    // swipe, or the next Homebox page fetch.
+    bool stock_confirm_open = false;
+    char stock_confirm_name[160] = {};
+    int stock_confirm_qty = 1;
     // Action overlay state: opened by tapping an item row; its buttons
     // execute the action right away (see handle_tap).
     bool overlay_open = false;

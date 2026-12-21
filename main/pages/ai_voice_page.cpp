@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstring>
 
+#include "mic_icon_data.h"
 #include "page.h"
 
 namespace {
@@ -20,17 +21,6 @@ void draw_centered(Canvas &canvas, int y, const char *text, uint8_t scale)
     const int width = canvas.text_width(text, scale);
     canvas.draw_text((canvas.width() - static_cast<uint16_t>(width)) / 2, y,
                     text, scale, GrayLevel::Black);
-}
-
-// The full-screen recording glyph: a bold microphone built from solid
-// rectangles (the canvas has no arc primitive), centred on the page.
-void draw_mic_glyph(Canvas &canvas, int cx)
-{
-    // Capsule body.
-    canvas.fill_rect(cx - 70, 150, 140, 280, GrayLevel::Black);
-    // Stand and base.
-    canvas.fill_rect(cx - 12, 430, 24, 52, GrayLevel::Black);
-    canvas.fill_rect(cx - 90, 482, 180, 18, GrayLevel::Black);
 }
 
 // Copies at most `max_bytes` bytes of s into out (cutting at a UTF-8
@@ -64,10 +54,15 @@ void ai_voice_page_render(Canvas &canvas, const AppState &state)
 
     switch (ai.status) {
     case AiVoiceStatus::Recording: {
-        // Full-screen capture view while the button is held.
-        draw_mic_glyph(canvas, canvas.width() / 2);
-        draw_centered(canvas, 560, "NAHME AUF …", 3);
-        draw_centered(canvas, 650, "TASTE LOSLASSEN ZUM SENDEN", 2);
+        // Full-screen capture view while the button is held: the prompt,
+        // the rasterized microphone icon (scripts/gen_mic_icon.py), and
+        // the release hint.
+        draw_centered(canvas, 110, "Wie kann ich helfen?", 3);
+        canvas.draw_bitmap_1bpp((canvas.width() - kMicIconWidth) / 2, 210,
+                                kMicIconWidth, kMicIconHeight,
+                                kMicIconBitmap, GrayLevel::Black);
+        draw_centered(canvas, 520, "NAHME AUF …", 3);
+        draw_centered(canvas, 640, "TASTE LOSLASSEN ZUM SENDEN", 2);
         break;
     }
     case AiVoiceStatus::Processing: {

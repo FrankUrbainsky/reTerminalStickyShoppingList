@@ -136,6 +136,26 @@ void clamp_shopping_list_scroll(AppState &state)
     }
 }
 
+// Fetches the Koffan list fresh and positions the scroll window on the
+// row a voice action just touched: after the unticked-first sort the
+// added (or newly unchecked) item is the last unchecked row. Used by the
+// AI-action post-navigation block and by the stock sheet's Ja band.
+void fetch_shopping_list_positioned(AppState &state)
+{
+    update_shopping_list(state);
+    int last_unchecked = -1;
+    for (int i = 0; i < state.shopping_list.count; ++i) {
+        if (!state.shopping_list.items[i].completed) {
+            last_unchecked = i;
+        }
+    }
+    if (last_unchecked >= 0) {
+        state.shopping_list_scroll =
+            last_unchecked - shopping_list_visible_rows() + 1;
+    }
+    clamp_shopping_list_scroll(state);
+}
+
 // Keeps the Homebox item scroll offset within [0, count - visible].
 void clamp_homebox_item_scroll(AppState &state)
 {
@@ -184,8 +204,10 @@ void fetch_homebox_page(AppState &state)
 {
     HomeboxData &hb = state.homebox;
     // A fetch re-reads the server state: close any open overlay so it
-    // can never reference a stale row after the list changed.
+    // can never reference a stale row after the list changed. The stock
+    // sheet declines with it: re-entering the page is a fresh context.
     hb.overlay_open = false;
+    hb.stock_confirm_open = false;
     update_homebox_overview(state);
     if (hb.selected_container >= hb.container_count) {
         // The container list shrank (or emptied) while the page was away.
@@ -378,6 +400,9 @@ esp_err_t handle_tap(Canvas &canvas, AppState &state, int page_x, int page_y)
             }
             ESP_LOGI(kTag, "Opening Homebox container '%s'",
                      state.homebox.containers[index].name);
+            // Touch navigation starts a fresh browsing context: drop any
+            // AI search highlight from a previous session.
+            state.homebox.search_id_count = 0;
             state.homebox.selected_container = index;
             const esp_err_t result = update_homebox_items(state);
             if (result != ESP_OK) {
@@ -440,6 +465,30 @@ esp_err_t handle_tap(Canvas &canvas, AppState &state, int page_x, int page_y)
             state.homebox.overlay_open = false;
             render_current_page(canvas, state);
             return refresh_current_page(state);
+        case HomeboxHit::StockConfirmAdd: {
+            // "Ja, doch hinzufügen": commit the pending voice add (a
+            // matching completed row is unchecked instead of duplicated,
+            // otherwise the item is created), then show the shopping
+            // list with the touched row in view — the same positioning
+            // the AI-action path applies after an add.
+            const bool changed =
+                ai_commit_list_add(state, state.homebox.stock_confirm_name,
+                                   state.homebox.stock_confirm_qty);
+            state.homebox.stock_confirm_open = false;
+            if (changed) {
+                state.current_page = PageId::ShoppingList;
+                fetch_shopping_list_positioned(state);
+                app_event_set_swipe_mode(swipe_mode_for_page(state));
+            }
+            render_current_page(canvas, state);
+            return refresh_current_page(state);
+        }
+        case HomeboxHit::StockConfirmSkip:
+            // "Nein": the item stays off the shopping list; the sheet
+            // closes and the highlighted rows remain browsable.
+            state.homebox.stock_confirm_open = false;
+            render_current_page(canvas, state);
+            return refresh_current_page(state);
         case HomeboxHit::None:
             break;
         }
@@ -475,7 +524,8 @@ esp_err_t handle_app_event(Canvas &canvas,
         const bool homebox_items =
             state.current_page == PageId::Homebox &&
             !homebox_overview_shown(state) &&
-            !state.homebox.overlay_open;  // no scrolling behind overlay
+            !state.homebox.overlay_open &&
+            !state.homebox.stock_confirm_open;  // no scrolling behind a sheet
         if (!shopping && !homebox_items) {
             return ESP_OK;  // stale scroll from a previous page
         }
@@ -568,6 +618,14 @@ esp_err_t handle_app_event(Canvas &canvas,
         // page ignores it — the recipe drill-down handles its back-swipe
         // via RecipePrevPage.
         if (state.current_page == PageId::Homebox) {
+            if (state.homebox.stock_confirm_open) {
+                // Back-swipe declines the pending voice add, like the
+                // sheet's Nein band: the question closes, the browse
+                // context stays.
+                state.homebox.stock_confirm_open = false;
+                render_current_page(canvas, state);
+                return refresh_current_page(state);
+            }
             if (state.homebox.overlay_open) {
                 state.homebox.overlay_open = false;
                 render_current_page(canvas, state);
@@ -648,6 +706,23 @@ esp_err_t handle_app_event(Canvas &canvas,
         const esp_err_t result = ai_voice_process(state);
         ESP_LOGI(kTag, "AI voice round trip finished: %s",
                  esp_err_to_name(result));
+        if (result == ESP_OK && state.current_page != PageId::AiVoice) {
+            // An executed voice action navigated to a data page: fill it
+            // like a normal page entry would. The shopping list needs a
+            // fresh fetch and a scroll onto the touched row; the Homebox
+            // search action already fetched and positioned its rows (and
+            // the stock sheet, if any, is waiting for a tap).
+            if (state.current_page == PageId::ShoppingList) {
+                fetch_shopping_list_positioned(state);
+            }
+            app_idle_set_timeout_ms(idle_timeout_ms_for(state));
+            app_event_set_swipe_mode(swipe_mode_for_page(state));
+        }
+        if (result == ESP_OK) {
+            // Audible confirmation that the answer is on screen (the
+            // press beep already announced the live mic).
+            sticky_buzzer_beep();
+        }
         render_current_page(canvas, state);
         return refresh_current_page(state);
     }
@@ -656,6 +731,10 @@ esp_err_t handle_app_event(Canvas &canvas,
         // sleep. The power button is the only wake source; waking is a
         // full reboot, so no state has to survive the sleep itself.
         ESP_LOGI(kTag, "Entering deep sleep after idle timeout");
+        // The conversation history is RAM-resident and a deep sleep
+        // power-cycles it anyway; clearing explicitly keeps the "fresh
+        // conversation after sleep" intent obvious in the code.
+        ai_voice_history_clear();
         const esp_err_t touch_result = sticky_touch_prepare_sleep();
         if (touch_result != ESP_OK) {
             ESP_LOGW(kTag, "Touch sleep preparation failed (%s); sleeping anyway",

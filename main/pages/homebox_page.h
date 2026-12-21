@@ -12,6 +12,8 @@ enum class HomeboxHit {
     OverlayPrimary,  // the overlay's first action band (−1 / Löschen)
     OverlayCompanion,  // the overlay's second action band (… + Zettel)
     OverlayCancel,   // the overlay's Abbrechen band
+    StockConfirmAdd,  // the stock sheet's Ja band (voice add_to_list)
+    StockConfirmSkip,  // the stock sheet's Nein band
 };
 
 // Renders the Homebox inventory (container overview or an open container's

@@ -1,6 +1,7 @@
 #include "app_data.h"
 
 #include <cstdarg>
+#include <cctype>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -13,6 +14,7 @@
 #include "config.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "homebox_page.h"
 #include "net_client.h"
 #include "sticky_mic.h"
 
@@ -1181,12 +1183,26 @@ constexpr int kLlmTimeoutMs = 120000;
 
 // System prompt for the voice view. Short German answers: the e-ink
 // screen is the output channel, and the transcription may contain
-// errors the LLM should silently correct.
+// errors the LLM should silently correct. The two device actions are a
+// bounded vocabulary (see ai_execute_actions below): the model signals
+// them by embedding a JSON object in its answer, which the firmware
+// executes and then replaces the screen with the resulting data page.
 constexpr char kAiSystemPrompt[] =
     "Du bist der Sprachassistent eines Küchen-Terminals. Der Nutzer "
     "spricht per Mikrofon; dir wird die Transkription gezeigt, die "
     "Fehler enthalten kann. Antworte auf Deutsch in höchstens drei "
-    "kurzen Sätzen.";
+    "kurzen Sätzen. "
+    "Du kannst zwei Geräte-Aktionen auslösen. Wenn der Nutzer etwas "
+    "hinzufügen oder bestellen möchte, antworte NUR mit genau einer "
+    "JSON-Zeile ohne weiteren Text: "
+    "{\"action\":\"add_to_list\",\"name\":\"Brot\",\"quantity\":2} — "
+    "name ist der Artikel, quantity ist optional (Standard 1). "
+    "Wenn der Nutzer fragt, ob oder wo etwas auf Vorrat ist, antworte "
+    "NUR mit: {\"action\":\"search_inventory\",\"name\":\"Brot\"} — "
+    "name ist der Suchbegriff. "
+    "Bei diesen zwei Aktionen zeigt der Bildschirm die Einkaufsliste "
+    "bzw. das Inventar mit markierter Zeile; dein Text wird dann nicht "
+    "angezeigt. Alle sonstigen Fragen: kurze Textantwort ohne JSON.";
 
 // Response budget for the screen: the wrapped view fits roughly 20 lines
 // at scale 2; cut longer answers at a UTF-8 character boundary.
@@ -1346,8 +1362,494 @@ char s_ai_llm_body[AiVoiceData::kMaxTranscription * 3 *
 char s_ai_stt_text[AiVoiceData::kMaxTranscription];
 char s_ai_llm_content[AiVoiceData::kMaxResponse * 2];
 char s_ai_hist_esc[kHistoryMsgBytes * 3 + 8];
+// The system prompt embeds JSON examples with literal quote characters;
+// it must be escaped before it goes into the request body (worst case
+// doubles every quote character).
+char s_ai_prompt_esc[sizeof(kAiSystemPrompt) * 2];
+
+// ---------------------------------------------------------------------------
+// Voice action vocabulary (the "on-device tools" contract).
+//
+// The LLM triggers bounded actions by embedding JSON objects in its
+// answer; ai_execute_actions() scans the answer for top-level objects
+// (string-aware brace matching) and dispatches on the "action" field.
+// Unknown actions are logged and ignored — a malformed contract degrades
+// to plain text on the AiVoice page. Current vocabulary:
+//
+//   {"action":"add_to_list","name":"Brot","quantity":2}
+//       -> POST the item to Koffan, navigate to the shopping list
+//          (scrolled to the new row). quantity optional, default 1.
+//   {"action":"search_inventory","name":"Brot"}
+//       -> search Homebox for the term, open the matching Küche
+//          container, invert the matching rows, navigate to the item
+//          view scrolled to the first match.
+//
+// Navigation is a plain state.current_page write; the app layer notices
+// the change after ai_voice_process() returns and fetches/positions the
+// target page like any other page entry.
+// ---------------------------------------------------------------------------
+
+// Upper bound on action objects honoured per response, so a runaway or
+// prompt-injected answer cannot loop the network for minutes.
+constexpr int kMaxActionsPerResponse = 8;
+
+struct AiActionOutcome {
+    bool any_action = false;      // at least one action object was parsed
+    bool navigated = false;       // state.current_page was set to a page
+    bool list_added = false;      // at least one add_to_list succeeded
+    bool searched = false;        // search_inventory action was executed
+    bool inventory_found = false; // search_inventory found a match
+};
+
+// Percent-encode a URL path/query component (RFC 3986 unreserved chars
+// pass through; everything else becomes %XX — UTF-8 bytes included, so
+// umlauts survive into the Homebox ?q= filter).
+void url_encode_component(const char *src, char *out, size_t out_size)
+{
+    size_t o = 0;
+    for (const char *p = src; *p != '\0' && o + 4 < out_size; ++p) {
+        const unsigned char c = static_cast<unsigned char>(*p);
+        const bool unreserved =
+            (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') ||
+            (c >= '0' && c <= '9') || c == '-' || c == '_' ||
+            c == '.' || c == '~';
+        if (unreserved) {
+            out[o++] = static_cast<char>(c);
+        } else {
+            o += static_cast<size_t>(
+                std::snprintf(out + o, out_size - o, "%%%02X", c));
+        }
+    }
+    out[o] = '\0';
+}
+
+// Return a pointer to the '}' closing the JSON object that starts at s,
+// or nullptr when the object is truncated. String-aware: braces inside
+// string literals do not count.
+const char *find_json_object_end(const char *s)
+{
+    int depth = 0;
+    bool in_string = false;
+    bool escaped = false;
+    for (const char *p = s; *p != '\0'; ++p) {
+        if (escaped) {
+            escaped = false;
+            continue;
+        }
+        if (in_string && *p == '\\') {
+            escaped = true;
+            continue;
+        }
+        if (*p == '"') {
+            in_string = !in_string;
+            continue;
+        }
+        if (in_string) {
+            continue;
+        }
+        if (*p == '{') {
+            ++depth;
+        } else if (*p == '}' && --depth == 0) {
+            return p;
+        }
+    }
+    return nullptr;
+}
+
+// Extract the "parent" object's id from one entity of the Homebox ?q=
+// search response. The entity's own id/name come first in the
+// serialization order, so the parent object is found by locating the
+// "parent" key and scanning for its "id" from there. Returns false for
+// parent:null (unassigned) or a missing parent.
+bool extract_parent_id(const char *start, const char *end,
+                       char *out, size_t out_size)
+{
+    for (const char *p = start; p != nullptr && p < end;) {
+        p = strstr(p, "\"parent\"");
+        if (p == nullptr || p >= end) {
+            return false;
+        }
+        p += strlen("\"parent\"");
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\n' ||
+                           *p == '\r' || *p == ':')) {
+            ++p;
+        }
+        if (p < end && *p == '{') {
+            // The parent object's own "id" is the first one in there.
+            if (extract_string_field(p, end, "id", out, out_size)) {
+                return true;
+            }
+        }
+        // parent was null or lacked an id: keep looking (an entity should
+        // only carry one "parent" key, but stay defensive).
+        p = (p < end) ? p + 1 : end;
+    }
+    return false;
+}
+
+// Case-insensitive (ASCII) substring test. UTF-8 bytes >= 0x80 compare
+// byte-equal under tolower in the C locale, so umlauts match themselves.
+bool contains_ci(const char *haystack, const char *needle)
+{
+    if (needle == nullptr || needle[0] == '\0') {
+        return true;
+    }
+    for (const char *h = haystack; h != nullptr && *h != '\0'; ++h) {
+        const char *a = h;
+        const char *b = needle;
+        while (*a != '\0' && *b != '\0' &&
+               std::tolower(static_cast<unsigned char>(*a)) ==
+                   std::tolower(static_cast<unsigned char>(*b))) {
+            ++a;
+            ++b;
+        }
+        if (*b == '\0') {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Does a voice-spoken item name match a shopping-list row name? A
+// case-insensitive exact match always counts; substring containment in
+// either direction only counts when the shorter name is at least 4
+// characters long ("Honig" matches "Honig hell", but "Ei" does not match
+// every "Eier"-style row).
+bool shopping_name_matches(const char *voice, const char *listed)
+{
+    if (voice == nullptr || listed == nullptr) {
+        return false;
+    }
+    if (!contains_ci(voice, listed) && !contains_ci(listed, voice)) {
+        return false;
+    }
+    const size_t voice_len = std::strlen(voice);
+    const size_t listed_len = std::strlen(listed);
+    if (voice_len == listed_len) {
+        return true;  // equal length + one contains the other: exact match
+    }
+    const size_t shorter = voice_len < listed_len ? voice_len : listed_len;
+    return shorter >= 4;
+}
+
+// Server-side stock search shared by the search_inventory and the
+// add_to_list actions: query Homebox (the ?q= filter matches name AND
+// description, verified 2026-12-21), keep the entities whose parent is
+// one of the kitchen containers, collect their ids into
+// state.homebox.search_ids (the item view inverts exactly those rows),
+// then open the first matching container and scroll its first match to
+// the middle of the window. Returns the number of matched entities: 0
+// when the kitchen stocks none, -1 when the search or the item fetch
+// failed (state rolled back to a coherent view in that case).
+static int homebox_search_kitchen_stock(AppState &state, const char *term)
+{
+    update_homebox_overview(state);
+    HomeboxData &hb = state.homebox;
+    hb.search_id_count = 0;  // every action collects a fresh match set
+    if (!hb.valid || hb.container_count == 0 || term == nullptr ||
+        term[0] == '\0') {
+        return -1;
+    }
+    char encoded[512];
+    url_encode_component(term, encoded, sizeof(encoded));
+    char url[640];
+    std::snprintf(url, sizeof(url), "%s/api/v1/entities?q=%s",
+                  HOMEBOX_BASE_URL_MACRO, encoded);
+    HttpResult result = {};
+    const esp_err_t err =
+        http_get_json(url, HOMEBOX_TOKEN_MACRO, s_homebox_body,
+                      sizeof(s_homebox_body));
+    if (err != ESP_OK) {
+        ESP_LOGW(kTag, "kitchen stock search failed: %s",
+                 esp_err_to_name(err));
+        if (result.body != nullptr) {
+            free(result.body);
+        }
+        return -1;
+    }
+
+    // Keep only the entities sitting in a kitchen container; the first
+    // matching container is the one that gets opened. Ids from other
+    // kitchen containers are collected too (harmless — the item view
+    // only highlights rows it actually shows).
+    int match_container = -1;
+    int match_count = 0;
+    auto visit_entity = [&](const char *start, const char *end) {
+        char parent_id[40];
+        if (!extract_parent_id(start, end, parent_id, sizeof(parent_id))) {
+            return true;  // unassigned or parentless: not kitchen stock
+        }
+        for (int c = 0; c < hb.container_count; ++c) {
+            if (strcmp(hb.containers[c].id, parent_id) != 0) {
+                continue;
+            }
+            if (match_container < 0) {
+                match_container = c;
+            }
+            ++match_count;
+            if (hb.search_id_count < HomeboxData::kMaxSearchIds) {
+                char own_id[40];
+                if (extract_string_field(start, end, "id", own_id,
+                                         sizeof(own_id))) {
+                    std::snprintf(hb.search_ids[hb.search_id_count],
+                                  sizeof(hb.search_ids[0]), "%s", own_id);
+                    ++hb.search_id_count;
+                }
+            }
+            return true;
+        }
+        return true;
+    };
+    walk_json_array(s_homebox_body, "\"items\"", visit_entity);
+    if (match_container < 0) {
+        return 0;
+    }
+
+    // Open the container; the highlight follows the collected ids, and
+    // the first match lands roughly in the middle of the window.
+    hb.selected_container = match_container;
+    const esp_err_t items_err = update_homebox_items(state);
+    if (items_err != ESP_OK) {
+        ESP_LOGW(kTag, "kitchen stock search: item fetch failed: %s",
+                 esp_err_to_name(items_err));
+        hb.search_id_count = 0;
+        hb.selected_container = -1;
+        return -1;
+    }
+    int first_match = -1;
+    for (int i = 0; i < hb.item_count && first_match < 0; ++i) {
+        for (int k = 0; k < hb.search_id_count; ++k) {
+            if (strcmp(hb.items[i].id, hb.search_ids[k]) == 0) {
+                first_match = i;
+                break;
+            }
+        }
+    }
+    if (first_match < 0) {
+        // Should not happen — the ids came from this very container.
+        // Roll back rather than show an unexplained, unhighlighted view.
+        ESP_LOGW(kTag,
+                 "kitchen stock search: matched ids not in the fetched list");
+        hb.search_id_count = 0;
+        hb.selected_container = -1;
+        return -1;
+    }
+    const int visible = homebox_visible_rows();
+    int scroll = first_match - visible / 2;
+    const int max_scroll =
+        hb.item_count > visible ? hb.item_count - visible : 0;
+    if (scroll > max_scroll) {
+        scroll = max_scroll;
+    }
+    if (scroll < 0) {
+        scroll = 0;
+    }
+    hb.item_scroll = scroll;
+    ESP_LOGI(kTag,
+             "kitchen stock search '%s': container '%s', %d match(es), "
+             "first row %d of %d",
+             term, hb.containers[match_container].name, match_count,
+             first_match, hb.item_count);
+    return match_count;
+}
 
 }  // namespace
+
+// The Koffan side of a voice-driven add (see app_data.h): dedupe against
+// completed rows, else create. The caller decides where the screen goes.
+// Defined at file scope (outside the anonymous namespace below/above) so
+// app.cpp can call it from the stock sheet's Ja band.
+bool ai_commit_list_add(AppState &state, const char *name, int quantity)
+{
+    char item_name[160];
+    std::snprintf(item_name, sizeof(item_name), "%s", name);
+    trim_ascii_space(item_name);
+    if (item_name[0] == '\0') {
+        ESP_LOGW(kTag, "list add without a name");
+        return false;
+    }
+    int qty = 1;
+    if (quantity > 0) {
+        qty = quantity > 999 ? 999 : quantity;
+    }
+
+    // Fetch the current list (sorted unticked-first) so completed rows
+    // can be deduped against.
+    update_shopping_list(state);
+
+    bool unchecked_existing = false;
+    if (state.shopping_list.valid) {
+        for (int i = 0; i < state.shopping_list.count &&
+                      !unchecked_existing; ++i) {
+            const ShoppingItem &item = state.shopping_list.items[i];
+            if (item.completed &&
+                shopping_name_matches(item_name, item.name)) {
+                if (koffan_toggle_item(item.id) == ESP_OK) {
+                    unchecked_existing = true;
+                    ESP_LOGI(kTag,
+                             "list add: '%s' matches completed row "
+                             "%d — unchecked instead of duplicating",
+                             item_name, item.id);
+                } else {
+                    ESP_LOGW(kTag,
+                             "list add: toggling row %d failed, "
+                             "falling back to create",
+                             item.id);
+                }
+            }
+        }
+    }
+    if (unchecked_existing) {
+        return true;
+    }
+    if (koffan_create_item(item_name, qty) == ESP_OK) {
+        ESP_LOGI(kTag, "list add: '%s' x%d created", item_name, qty);
+        return true;
+    }
+    ESP_LOGW(kTag, "list add: Koffan create failed for '%s'", item_name);
+    return false;
+}
+
+namespace {
+
+// The add_to_list action. First checks the kitchen inventory: when the
+// article is already stocked, the Homebox item view opens exactly like a
+// search_inventory call (matched rows highlighted) with a Ja/Nein sheet
+// asking whether to put it on the shopping list anyway — the Koffan add
+// happens only on the Ja band. When the kitchen does not stock it (or
+// the check failed), the item goes straight onto the list, deduped
+// against completed rows (a match is unchecked, never duplicated). No
+// banner: the highlighted inventory view is the reminder.
+void ai_action_add_to_list(AppState &state, const char *name,
+                           long quantity, AiActionOutcome &outcome)
+{
+    outcome.any_action = true;
+    char item_name[160];
+    std::snprintf(item_name, sizeof(item_name), "%s", name);
+    trim_ascii_space(item_name);
+    if (item_name[0] == '\0') {
+        ESP_LOGW(kTag, "add_to_list action without a name");
+        return;
+    }
+    int qty = 1;
+    if (quantity > 0) {
+        qty = quantity > 999 ? 999 : static_cast<int>(quantity);
+    }
+
+    const int in_stock = homebox_search_kitchen_stock(state, item_name);
+    if (in_stock > 0) {
+        // Stocked: show the highlighted inventory plus the question
+        // sheet; the Koffan add waits for the Ja band (handle_tap in
+        // app.cpp commits it).
+        HomeboxData &hb = state.homebox;
+        hb.overlay_open = false;
+        hb.stock_confirm_open = true;
+        std::snprintf(hb.stock_confirm_name,
+                      sizeof(hb.stock_confirm_name), "%s", item_name);
+        hb.stock_confirm_qty = qty;
+        state.current_page = PageId::Homebox;
+        outcome.navigated = true;
+        return;
+    }
+    if (in_stock < 0) {
+        ESP_LOGW(kTag,
+                 "add_to_list: kitchen check unavailable for '%s'; "
+                 "adding without the reminder",
+                 item_name);
+    }
+
+    // Not stocked (or the check failed): commit straight away.
+    if (!ai_commit_list_add(state, item_name, qty)) {
+        return;  // nothing happened; the fallback message covers the screen
+    }
+    outcome.list_added = true;
+    state.current_page = PageId::ShoppingList;
+    outcome.navigated = true;
+}
+
+// The search_inventory action ("do we have that?"): query Homebox for
+// the term and open the matching kitchen container with the matched rows
+// highlighted. The highlight predicate is entity-id membership (the
+// server's q filter matches name AND description, so a name test would
+// reject legitimate hits like a crispbread whose description says
+// "Knäckebrot"); the shared search helper collects the ids, opens the
+// container, scrolls to the first match, and rolls back when nothing
+// really matched.
+void ai_action_search_inventory(AppState &state, const char *term,
+                                AiActionOutcome &outcome)
+{
+    outcome.any_action = true;
+    outcome.searched = true;
+    char query[64];
+    std::snprintf(query, sizeof(query), "%s", term);
+    trim_ascii_space(query);
+    if (query[0] == '\0') {
+        ESP_LOGW(kTag, "search_inventory action without a name");
+        return;
+    }
+    const int matches = homebox_search_kitchen_stock(state, query);
+    if (matches <= 0) {
+        ESP_LOGI(kTag, "search_inventory: '%s' — %d match(es) in the kitchen",
+                 query, matches);
+        return;
+    }
+    state.current_page = PageId::Homebox;
+    outcome.navigated = true;
+    outcome.inventory_found = true;
+}
+
+// Scan the LLM answer for action objects and execute them. Malformed or
+// unknown objects are logged and skipped; the answer still renders as
+// plain text when nothing navigates away.
+AiActionOutcome ai_execute_actions(AppState &state, const char *content)
+{
+    AiActionOutcome outcome;
+    if (content == nullptr) {
+        return outcome;
+    }
+    const char *p = content;
+    for (int n = 0; n < kMaxActionsPerResponse; ++n) {
+        p = strchr(p, '{');
+        if (p == nullptr) {
+            break;
+        }
+        const char *end = find_json_object_end(p);
+        if (end == nullptr) {
+            break;  // truncated JSON: stop scanning
+        }
+        char action[32];
+        char name[160];
+        action[0] = '\0';
+        name[0] = '\0';
+        long quantity = 0;
+        const bool has_action =
+            extract_string_field(p, end, "action", action, sizeof(action));
+        extract_string_field(p, end, "name", name, sizeof(name));
+        extract_int_field(p, end, "quantity", quantity);
+        if (has_action && strcmp(action, "add_to_list") == 0) {
+            ai_action_add_to_list(state, name, quantity, outcome);
+        } else if (has_action && strcmp(action, "search_inventory") == 0) {
+            ai_action_search_inventory(state, name, outcome);
+        } else {
+            ESP_LOGW(kTag, "ignoring unknown voice action '%s'",
+                     has_action ? action : "(malformed object)");
+        }
+        p = end + 1;
+    }
+    return outcome;
+}
+
+}  // namespace
+
+void ai_voice_history_clear()
+{
+    const size_t dropped = s_ai_history_count;
+    s_ai_history_count = 0;
+    if (dropped > 0) {
+        ESP_LOGI(kTag, "AI conversation history cleared (%u message(s))",
+                 static_cast<unsigned>(dropped));
+    }
+}
 
 esp_err_t ai_voice_process(AppState &state)
 {
@@ -1449,6 +1951,10 @@ esp_err_t ai_voice_process(AppState &state)
     //    loading a second copy (see References/Ollama API in the vault).
     json_escape_into(ai.transcription, s_ai_user_msg,
                      sizeof(s_ai_user_msg));
+    // The system prompt embeds JSON examples with literal quote
+    // characters: escape it before splicing it into the request body.
+    json_escape_into(kAiSystemPrompt, s_ai_prompt_esc,
+                     sizeof(s_ai_prompt_esc));
     size_t off = 0;
     off = append_clamped(s_ai_llm_body, off, sizeof(s_ai_llm_body),
                          "{\"model\":\"%s\",\"stream\":false,"
@@ -1456,7 +1962,7 @@ esp_err_t ai_voice_process(AppState &state)
                          OLLAMA_MODEL_MACRO);
     off = append_clamped(s_ai_llm_body, off, sizeof(s_ai_llm_body),
                          "{\"role\":\"system\",\"content\":\"%s\"},",
-                         kAiSystemPrompt);
+                         s_ai_prompt_esc);
     for (size_t i = 0; i < s_ai_history_count; ++i) {
         json_escape_into(s_ai_history[i].content, s_ai_hist_esc,
                          sizeof(s_ai_hist_esc));
@@ -1504,10 +2010,31 @@ esp_err_t ai_voice_process(AppState &state)
     truncate_utf8(ai.response, kResponseScreenBytes);
 
     // 6. Remember this turn so follow-up questions carry the context.
+    //    Action answers go into the history as-is: the JSON line doubles
+    //    as a pattern example for the next turns.
     ai_history_append("user", ai.transcription);
     ai_history_append("assistant", s_ai_llm_content);
     ESP_LOGI(kTag, "history now holds %u message(s)",
-             static_cast<unsigned>(s_ai_history_count));
+              static_cast<unsigned>(s_ai_history_count));
+
+    // 7. Execute any embedded device actions (bounded vocabulary). An
+    //    action may set state.current_page to a data page; the app layer
+    //    notices the change once this function returns. When an action was
+    //    requested but nothing navigated (search miss, API failure), the
+    //    raw JSON would be an ugly screen answer — swap in a German note.
+    const AiActionOutcome actions =
+        ai_execute_actions(state, s_ai_llm_content);
+    if (actions.any_action && !actions.navigated) {
+        if (actions.searched && !actions.inventory_found) {
+            std::snprintf(ai.response, sizeof(ai.response),
+                          "Nichts im Inventar gefunden.");
+        } else {
+            std::snprintf(ai.response, sizeof(ai.response),
+                          "Aktion fehlgeschlagen — bitte erneut versuchen.");
+        }
+        ai.status = AiVoiceStatus::Ready;
+        return ESP_OK;
+    }
 
     ai.status = AiVoiceStatus::Ready;
     ESP_LOGI(kTag, "AI response ready (%u bytes)",

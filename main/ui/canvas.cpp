@@ -275,6 +275,41 @@ int Canvas::draw_text_wrapped(int x, int y, int max_width, const char *text,
     return drew_any ? y + line_pitch : y;
 }
 
+void Canvas::draw_bitmap_1bpp(int x, int y, int width, int height,
+                              const uint8_t *bits, GrayLevel color)
+{
+    if (bits == nullptr || width <= 0 || height <= 0 ||
+        (width % 8) != 0) {
+        return;  // degenerate request: nothing to blit
+    }
+    // Run-length blit: each horizontal run of ink becomes one fill_rect,
+    // so sparse icons cost a handful of rects per row instead of width
+    // draw_pixel calls.
+    for (int row = 0; row < height; ++row) {
+        // row_bits already skips to the row's first byte; indexing it with
+        // the row-relative column must NOT add the row offset again.
+        const uint8_t *row_bits = bits + (static_cast<size_t>(row) * width) / 8;
+        int col = 0;
+        while (col < width) {
+            const bool inked = (row_bits[col / 8] >> (7 - (col % 8))) & 1u;
+            if (!inked) {
+                ++col;
+                continue;
+            }
+            int run = 1;
+            while (col + run < width) {
+                const int next = col + run;
+                if (!((row_bits[next / 8] >> (7 - (next % 8))) & 1u)) {
+                    break;
+                }
+                ++run;
+            }
+            fill_rect(x + col, y + row, run, 1, color);
+            col += run;
+        }
+    }
+}
+
 void Canvas::draw_text_vcenter(int x, int center_y, const char *text,
                                uint8_t scale, GrayLevel color)
 {

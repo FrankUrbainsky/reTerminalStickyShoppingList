@@ -52,12 +52,29 @@ esp_err_t homebox_apply_action(AppState &state, int item_index,
 
 // --- AI voice ---
 
+// The Koffan side of a voice-driven add: if a completed row of the
+// shopping list matches the name (case-insensitive; substring containment
+// only when the shorter name is at least 4 characters), uncheck that row
+// instead of creating a duplicate; otherwise create the item. Returns true
+// when the list changed. Navigation is up to the caller.
+bool ai_commit_list_add(AppState &state, const char *name, int quantity);
+
 // Runs the AI voice round trip: stops the mic capture, uploads the
 // recording as WAV to the STT service, asks the LLM about the
 // transcription, and fills state.ai_voice (status Ready, or Error with
 // the failure code the page translates into German). Called by the app
 // when the record button is released.
+//
+// The LLM may embed bounded action objects in its answer (see the action
+// vocabulary in app_data.cpp); executed actions can set state.current_page
+// to a data page (shopping list / inventory) as a side effect.
 esp_err_t ai_voice_process(AppState &state);
+
+// Drops the rolling conversation history so the next recording starts a
+// fresh conversation. Called before deep sleep: the buffer is RAM-resident
+// and a deep sleep power-cycles it anyway, but clearing explicitly keeps
+// the intent obvious if the sleep mode ever changes.
+void ai_voice_history_clear();
 
 // Shifts an ISO date "YYYY-MM-DD" in place by delta days. Leaves the string
 // untouched when it does not parse.

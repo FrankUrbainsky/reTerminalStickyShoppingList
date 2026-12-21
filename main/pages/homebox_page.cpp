@@ -12,6 +12,17 @@ constexpr int kPageWidth = 480;
 constexpr int kMargin = 40;
 constexpr int kContentWidth = kPageWidth - 2 * kMargin;
 
+// True when the entity id appears in the AI search's matched-id set.
+bool is_search_match(const HomeboxData &hb, const char *entity_id)
+{
+    for (int k = 0; k < hb.search_id_count; ++k) {
+        if (strcmp(hb.search_ids[k], entity_id) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
 // --- Overview geometry -------------------------------------------------
 // Container rows start below the subtitle band; the row height is generous
 // (56 px) because the overview has few rows and every one is a tap target.
@@ -46,6 +57,29 @@ constexpr int kOverlayBand2Top = 412;
 constexpr int kOverlayBand2Bottom = 476;
 constexpr int kOverlayBand3Top = 476;
 constexpr int kOverlayBand3Bottom = 540;
+
+// --- Stock-confirm sheet geometry ----------------------------------------
+// When a voice add_to_list action found the article in the kitchen, the
+// item view stays on screen (matched rows highlighted, like a search
+// call) and this bottom sheet asks whether to add it to the shopping
+// list anyway. The sheet is full width (480 px) so the article's name
+// gets the widest possible line: the name sits on its own line, cut
+// codepoint-safely with an ellipsis, so no name length can ever overflow
+// into the buttons; the fixed question wraps below it. The bands are
+// full-width Y bands like the action overlay's — the hit test routes
+// every tap through them while the sheet is open. The highlighted rows
+// above stay visible; the search action scrolls the first match to the
+// middle of the window.
+constexpr int kStockSheetTop = 520;
+constexpr int kStockSheetPad = 20;          // left/right text padding
+constexpr int kStockQuestionTop = 528;      // name line's top edge
+constexpr int kStockJaTop = 664;
+constexpr int kStockJaBottom = 732;
+constexpr int kStockNeinTop = 732;
+constexpr int kStockNeinBottom = 800;
+// Text budget: at scale 2 the line pitch is 40 px, and the gap between
+// kStockQuestionTop and kStockJaTop (136 px) holds the name line plus
+// the wrapped question (two lines) with a little slack.
 
 // Truncates `text` to at most max_width pixels at the given scale, cutting
 // the end off at a codepoint boundary and appending "..." when cut. The
@@ -145,6 +179,7 @@ void render_items(Canvas &canvas, const AppState &state)
         return;
     }
     char name[160];
+    const bool searching = hb.search_id_count > 0;
     for (int i = hb.item_scroll; i < hb.item_count &&
                                   i - hb.item_scroll < kVisibleItemRows;
          ++i) {
@@ -153,18 +188,30 @@ void render_items(Canvas &canvas, const AppState &state)
                       (i - hb.item_scroll) * kItemRowHeight;
         const int center_y = y + kItemRowHeight / 2;
 
+        // Search highlight: an active AI search inverts the matched rows
+        // (full-bleed black band, white text) so the wanted article pops
+        // out of the container's list.
+        const bool highlighted =
+            searching && is_search_match(hb, item.id);
+        if (highlighted) {
+            canvas.fill_rect(0, y, kPageWidth, kItemRowHeight,
+                            GrayLevel::Black);
+        }
+        const GrayLevel text_color =
+            highlighted ? GrayLevel::White : GrayLevel::Black;
+
         // Name column, cut at the codepoint boundary; the x-height band is
         // centred on the row like the shopping list's row text. Without the
         // inline action buttons the name spans nearly the full width.
         truncate_to_width(canvas, item.name, kNameRightEdge - kMargin, 2,
                           name, sizeof(name));
-        canvas.draw_text_vcenter(kMargin, center_y, name, 2, GrayLevel::Black);
+        canvas.draw_text_vcenter(kMargin, center_y, name, 2, text_color);
 
         // Quantity, right-aligned ending at the right margin.
         char qty[16];
         std::snprintf(qty, sizeof(qty), "%d", item.quantity);
         const int qty_x = kQtyRightEdge - canvas.text_width(qty, 2);
-        canvas.draw_text_vcenter(qty_x, center_y, qty, 2, GrayLevel::Black);
+        canvas.draw_text_vcenter(qty_x, center_y, qty, 2, text_color);
     }
 }
 
@@ -218,6 +265,50 @@ void render_overlay(Canvas &canvas, const AppState &state)
                     kOverlayBand3Bottom, GrayLevel::Black);
 }
 
+// Renders the stock-confirm bottom sheet on top of the item list: the
+// article's name (one line, ellipsized when long), the fixed question
+// below it, then the Ja / Nein bands. The highlighted, matched rows stay
+// visible above it; while the sheet is open every tap routes through the
+// two bands (see homebox_hit_test), so the list can neither scroll nor
+// open an overlay.
+void render_stock_confirm(Canvas &canvas, const AppState &state)
+{
+    const HomeboxData &hb = state.homebox;
+    // Full-width sheet: erase the rows showing through it, then frame it.
+    canvas.fill_rect(1, kStockSheetTop + 1, kPageWidth - 2,
+                     kStockNeinBottom - kStockSheetTop - 2, GrayLevel::White);
+    canvas.draw_rect(0, kStockSheetTop, kPageWidth,
+                     kStockNeinBottom - kStockSheetTop, GrayLevel::Black);
+    // Hairlines separate the two button bands, like the action overlay.
+    canvas.draw_line(0, kStockJaTop, kPageWidth - 1, kStockJaTop,
+                     GrayLevel::Black);
+    canvas.draw_line(0, kStockNeinTop, kPageWidth - 1, kStockNeinTop,
+                     GrayLevel::Black);
+
+    // Line 1: the article's name in quotes, cut codepoint-safely to one
+    // full-width line (ellipsis when cut) so no name can overflow into
+    // the buttons. Lines 2+: the fixed ask, word-wrapped below it.
+    const int text_width = kPageWidth - 2 * kStockSheetPad;
+    char quoted[180];
+    std::snprintf(quoted, sizeof(quoted), "„%s“", hb.stock_confirm_name);
+    char name_line[180];
+    truncate_to_width(canvas, quoted, text_width, 2, name_line,
+                      sizeof(name_line));
+    canvas.draw_text(kStockSheetPad, kStockQuestionTop, name_line, 2,
+                     GrayLevel::Black);
+    const FontMetrics &metrics = font_metrics();
+    const int pitch = (metrics.ascent + metrics.descent) * 2;
+    canvas.draw_text_wrapped(kStockSheetPad, kStockQuestionTop + pitch,
+                             text_width,
+                             "liegt schon im Inventar — trotzdem zum Zettel?",
+                             2, GrayLevel::Black);
+
+    draw_band_label(canvas, "JA, DOCH HINZUFÜGEN", kStockJaTop,
+                    kStockJaBottom, GrayLevel::Black);
+    draw_band_label(canvas, "NEIN, DANN NICHT", kStockNeinTop,
+                    kStockNeinBottom, GrayLevel::Black);
+}
+
 }  // namespace
 
 void homebox_page_render(Canvas &canvas, const AppState &state)
@@ -230,7 +321,9 @@ void homebox_page_render(Canvas &canvas, const AppState &state)
     } else {
         render_items(canvas, state);
     }
-    if (hb.overlay_open) {
+    if (hb.stock_confirm_open) {
+        render_stock_confirm(canvas, state);
+    } else if (hb.overlay_open) {
         render_overlay(canvas, state);
     }
 }
@@ -253,6 +346,19 @@ HomeboxHit homebox_hit_test(const AppState &state, int page_x, int page_y,
     index = -1;
     (void)page_x;  // every hit region is a full-width Y band
     const HomeboxData &hb = state.homebox;
+
+    // While the stock-confirm sheet is open every tap routes through its
+    // two bands: the question line is not a target, everything outside the
+    // sheet is ignored (the list behind cannot scroll or open overlays).
+    if (hb.stock_confirm_open) {
+        if (page_y >= kStockJaTop && page_y < kStockJaBottom) {
+            return HomeboxHit::StockConfirmAdd;
+        }
+        if (page_y >= kStockNeinTop && page_y < kStockNeinBottom) {
+            return HomeboxHit::StockConfirmSkip;
+        }
+        return HomeboxHit::None;
+    }
 
     // While the action overlay is open every tap routes through it: the
     // three button bands are full-width Y bands, X is ignored on purpose.

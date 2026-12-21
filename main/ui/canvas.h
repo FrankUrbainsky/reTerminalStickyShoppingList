@@ -46,6 +46,13 @@ public:
     int draw_text_wrapped(int x, int y, int max_width, const char *text,
                           uint8_t scale = 1,
                           GrayLevel color = GrayLevel::Black);
+    // Blits a 1 bpp bitmap (MSB-first, row-major, set bit = ink) at
+    // (x, y). `width` must be a multiple of 8 so rows are byte-aligned;
+    // `bits` holds width * height / 8 bytes. Runs of ink become
+    // fill_rects, so sparse icons stay fast.
+    void draw_bitmap_1bpp(int x, int y, int width, int height,
+                          const uint8_t *bits,
+                          GrayLevel color = GrayLevel::Black);
 
 private:
     // Rasterizes the code points in the half-open range [begin, end) with the
