@@ -275,6 +275,100 @@ int Canvas::draw_text_wrapped(int x, int y, int max_width, const char *text,
     return drew_any ? y + line_pitch : y;
 }
 
+int Canvas::count_wrapped_lines(const char *text, int max_width,
+                                uint8_t scale) const
+{
+    // Degenerate requests mirror draw_text_wrapped's fallbacks exactly:
+    // nullptr/empty draws nothing (0 lines), a non-positive scale or width
+    // draws the whole string on one overlong line (1 line).
+    if (text == nullptr || *text == '\0') {
+        return 0;
+    }
+    const int s = static_cast<int>(scale);
+    if (s <= 0 || max_width <= 0) {
+        return 1;
+    }
+    const int space_width = text_width(" ", scale);
+
+    int lines = 0;       // line breaks so far; the final line is unclosed
+    int line_width = 0;  // pen advance consumed on the current line (relative)
+    bool line_empty = true;  // no word placed on the current line yet
+    bool drew_any = false;
+    const char *p = text;
+    while (*p != '\0') {
+        // Skip whitespace between words, decoding each separator the same way
+        // draw_text_wrapped does.
+        while (*p != '\0' && static_cast<unsigned char>(*p) <= 0x20U) {
+            const char *next = p;
+            font_decode_utf8(next);
+            p = next;
+        }
+        if (*p == '\0') {
+            break;
+        }
+
+        // Measure the word exactly as draw_text_wrapped sums its advances,
+        // then advance p past it — the drawing loop's word loop advances p
+        // itself, and forgetting that here spins this function forever.
+        const char *word_start = p;
+        const char *word_end = p;
+        int word_width = 0;
+        uint32_t prev_codepoint = 0;
+        while (*word_end != '\0' &&
+               static_cast<unsigned char>(*word_end) > 0x20U) {
+            const char *next = word_end;
+            const uint32_t codepoint = font_decode_utf8(next);
+            word_width += pen_step(prev_codepoint, codepoint, s);
+            prev_codepoint = codepoint;
+            word_end = next;
+        }
+        p = word_end;
+
+        if (!line_empty &&
+            line_width + space_width + word_width > max_width) {
+            ++lines;  // the word starts a new line
+            line_width = 0;
+            line_empty = true;
+        }
+        if (!line_empty) {
+            line_width += space_width;
+        }
+        line_empty = false;
+        drew_any = true;
+
+        if (word_width <= max_width) {
+            line_width += word_width;
+        } else {
+            // The word is wider than the whole line: draw_text_wrapped breaks
+            // it at the character level, one chunk per line. Count the chunks
+            // with the same condition the drawing loop uses.
+            int chunk_width = 0;
+            uint32_t prev_codepoint = 0;
+            const char *chunk_start = word_start;
+            const char *q = word_start;
+            while (q < word_end) {
+                const char *next = q;
+                const uint32_t codepoint = font_decode_utf8(next);
+                const int glyph_width =
+                    pen_step(prev_codepoint, codepoint, s);
+                if (chunk_width + glyph_width > max_width &&
+                    q > chunk_start) {
+                    ++lines;  // next chunk lands on the next line
+                    chunk_start = q;
+                    chunk_width = 0;
+                    prev_codepoint = 0;  // fresh line: first glyph has no pair
+                }
+                chunk_width += glyph_width;
+                prev_codepoint = codepoint;
+                q = next;
+            }
+            line_width = 0;   // the drawing loop resets the pen to x
+            line_empty = true;  // the next word starts on a fresh line
+        }
+    }
+    return drew_any ? lines + 1 : 0;
+}
+
 void Canvas::draw_bitmap_1bpp(int x, int y, int width, int height,
                               const uint8_t *bits, GrayLevel color)
 {

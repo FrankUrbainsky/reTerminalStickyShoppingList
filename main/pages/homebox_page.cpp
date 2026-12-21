@@ -42,15 +42,19 @@ constexpr int kNameRightEdge = 380;
 constexpr int kQtyRightEdge = kPageWidth - kMargin;
 
 // --- Action-overlay geometry ----------------------------------------------
-// Tapping an item row opens this overlay: the item's name on top, then the
-// three stacked full-width action bands (primary action, companion action,
-// Abbrechen). Tapping a band executes its action immediately. Bands are
-// full-width Y bands: the hit test ignores X entirely.
+// Tapping an item row opens this overlay: the item's FULL name, word-wrapped
+// on top, then the three stacked full-width action bands (primary action,
+// companion action, Abbrechen). Tapping a band executes its action
+// immediately. Bands are full-width Y bands: the hit test ignores X entirely,
+// and their Y extents are fixed constants — only the frame's TOP edge moves,
+// growing upward to fit however many lines the name wraps to (clamped at
+// kOverlayMinTop so the page title stays visible).
 constexpr int kOverlayX = 40;
-constexpr int kOverlayY = 260;
 constexpr int kOverlayW = 400;
-constexpr int kOverlayH = 280;
-constexpr int kOverlayNameCenterY = 300;
+constexpr int kOverlayNamePadX = 20;     // inner side padding of the name
+constexpr int kOverlayNamePadY = 20;     // padding above/below the name block
+constexpr int kOverlayNameMaxLines = 5;  // cap for pathological names
+constexpr int kOverlayMinTop = 100;       // frame never climbs above the title rule (y=90)
 constexpr int kOverlayBand1Top = 348;
 constexpr int kOverlayBand1Bottom = 412;
 constexpr int kOverlayBand2Top = 412;
@@ -125,6 +129,65 @@ void truncate_to_width(Canvas &canvas, const char *text, int max_width,
         buf[n + 3] = '\0';
     }
     std::snprintf(out, out_size, "%s", buf);
+}
+
+// Removes the final codepoint from a NUL-terminated buffer in place, skipping
+// UTF-8 continuation bytes first so multi-byte characters are never cut
+// mid-sequence. *len receives the new length; when nothing could be removed
+// (already empty) *len is unchanged.
+void drop_last_codepoint(char *buf, size_t *len)
+{
+    size_t n = *len;
+    while (n > 0 && (static_cast<unsigned char>(buf[n - 1]) & 0xC0) == 0x80) {
+        --n;
+    }
+    if (n == 0) {
+        return;
+    }
+    --n;
+    buf[n] = '\0';
+    *len = n;
+}
+
+// Copies `text` into `out`, dropping trailing codepoints (UTF-8-safe) until it
+// word-wraps to at most max_lines lines — the safety net for pathological
+// names (the AI action vocabulary can carry arbitrary LLM-produced strings,
+// and the overlay frame grows upward to fit the name only so far). When
+// codepoints were dropped, "..." is appended as long as the marker itself
+// still fits under the line cap.
+void fit_name_to_lines(Canvas &canvas, const char *text, int max_width,
+                       uint8_t scale, int max_lines, char *out,
+                       size_t out_size)
+{
+    if (text == nullptr) {
+        out[0] = '\0';
+        return;
+    }
+    size_t n = std::strlen(text);
+    if (n >= out_size) {
+        n = out_size - 1;
+    }
+    std::memcpy(out, text, n);
+    out[n] = '\0';
+    bool dropped = false;
+    while (canvas.count_wrapped_lines(out, max_width, scale) > max_lines) {
+        const size_t before = n;
+        drop_last_codepoint(out, &n);
+        if (n == before) {
+            break;  // nothing left to drop
+        }
+        dropped = true;
+    }
+    if (dropped && n + 3 < out_size) {
+        std::memcpy(out + n, "...", 4);  // copies the NUL too
+        while (canvas.count_wrapped_lines(out, max_width, scale) > max_lines) {
+            const size_t before = n;
+            drop_last_codepoint(out, &n);  // eats the dots, then real text
+            if (n == before) {
+                break;
+            }
+        }
+    }
 }
 
 // Renders the container overview: title, the location's name as a subtitle,
@@ -225,15 +288,35 @@ void draw_band_label(Canvas &canvas, const char *label, int top, int bottom,
 }
 
 // Renders the action overlay on top of the item list: the tapped item's
-// name, then the three stacked full-width action bands. Tapping a band
-// executes its action immediately; Abbrechen just closes the overlay.
+// full name word-wrapped on top, then the three stacked full-width action
+// bands. Tapping a band executes its action immediately; Abbrechen just
+// closes the overlay. The frame's top edge grows upward with the wrapped
+// name; the bands' Y extents are fixed, so homebox_hit_test never moves.
 void render_overlay(Canvas &canvas, const AppState &state)
 {
     const HomeboxData &hb = state.homebox;
+    const HomeboxItem &item = hb.items[hb.overlay_item_index];
+
+    // The full name, wrapped to the frame's inner width. The frame's name
+    // area is sized from the wrapped line count, so every character of a
+    // realistic name is on screen.
+    const int name_width = kOverlayW - 2 * kOverlayNamePadX;
+    char name[160];
+    fit_name_to_lines(canvas, item.name, name_width, 2,
+                      kOverlayNameMaxLines, name, sizeof(name));
+    const FontMetrics &metrics = font_metrics();
+    const int line_pitch = (metrics.ascent + metrics.descent) * 2;
+    const int lines = canvas.count_wrapped_lines(name, name_width, 2);
+    int frame_top = kOverlayBand1Top - 2 * kOverlayNamePadY - lines * line_pitch;
+    if (frame_top < kOverlayMinTop) {
+        frame_top = kOverlayMinTop;
+    }
+    const int frame_height = kOverlayBand3Bottom - frame_top;
+
     // Erase the item rows showing through the box, then frame it.
-    canvas.fill_rect(kOverlayX + 1, kOverlayY + 1, kOverlayW - 2, kOverlayH - 2,
-                     GrayLevel::White);
-    canvas.draw_rect(kOverlayX, kOverlayY, kOverlayW, kOverlayH,
+    canvas.fill_rect(kOverlayX + 1, frame_top + 1, kOverlayW - 2,
+                     frame_height - 2, GrayLevel::White);
+    canvas.draw_rect(kOverlayX, frame_top, kOverlayW, frame_height,
                      GrayLevel::Black);
     // Hairlines between the action bands make the full-width tap targets
     // visible as a table of choices.
@@ -244,14 +327,11 @@ void render_overlay(Canvas &canvas, const AppState &state)
                      kOverlayX + kOverlayW - 1, kOverlayBand3Top,
                      GrayLevel::Black);
 
-    const HomeboxItem &item = hb.items[hb.overlay_item_index];
-    char name[160];
-    truncate_to_width(canvas, item.name, kOverlayW - 40, 2, name,
-                      sizeof(name));
-    const int name_x =
-        kOverlayX + (kOverlayW - canvas.text_width(name, 2)) / 2;
-    canvas.draw_text_vcenter(name_x, kOverlayNameCenterY, name, 2,
-                             GrayLevel::Black);
+    // The name block sits top-aligned in the frame's name area, which the
+    // frame_top computation sized to fit exactly.
+    canvas.draw_text_wrapped(kOverlayX + kOverlayNamePadX,
+                             frame_top + kOverlayNamePadY, name_width, name,
+                             2, GrayLevel::Black);
 
     // The primary band decreases the quantity while more than one is left,
     // and deletes the item otherwise; the companion band does the same and

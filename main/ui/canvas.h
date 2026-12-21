@@ -46,6 +46,12 @@ public:
     int draw_text_wrapped(int x, int y, int max_width, const char *text,
                           uint8_t scale = 1,
                           GrayLevel color = GrayLevel::Black);
+    // Number of display lines draw_text_wrapped would place for `text`
+    // wrapped to max_width — the measurement-only twin, sharing the same
+    // advance computation so the two can never disagree. Use it to size a
+    // container (frame, sheet) around wrapped text before drawing it.
+    int count_wrapped_lines(const char *text, int max_width,
+                            uint8_t scale = 1) const;
     // Blits a 1 bpp bitmap (MSB-first, row-major, set bit = ink) at
     // (x, y). `width` must be a multiple of 8 so rows are byte-aligned;
     // `bits` holds width * height / 8 bytes. Runs of ink become
