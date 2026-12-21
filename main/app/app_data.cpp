@@ -416,7 +416,8 @@ void format_date_german(const char *iso_date, char *out, size_t out_size)
 void update_shopping_list(AppState &state)
 {
     char body[16384] = {};
-    const esp_err_t result = http_get_json(KOFFAN_BASE_URL_MACRO "/api/v1/sections/1/items",
+    const esp_err_t result = http_get_json(KOFFAN_BASE_URL_MACRO "/api/v1/sections/"
+                                               KOFFAN_SECTION_ID_MACRO "/items",
                                            KOFFAN_TOKEN_MACRO, body, sizeof(body));
     state.shopping_list.valid = result == ESP_OK;
     state.shopping_list.error = result;
@@ -1007,7 +1008,7 @@ void update_homebox_overview(AppState &state)
     auto visit_node = [&](const char *start, const char *end) {
         char name[96];
         if (!extract_string_field(start, end, "name", name, sizeof(name)) ||
-            strcmp(name, "Küche") != 0) {
+            strcmp(name, HOMEBOX_LOCATION_MACRO) != 0) {
             return true;  // not the kitchen location; keep looking
         }
         found = true;
@@ -1040,7 +1041,8 @@ void update_homebox_overview(AppState &state)
     if (!found) {
         hb.valid = false;
         hb.error = ESP_ERR_NOT_FOUND;
-        ESP_LOGW(kTag, "Homebox tree has no location named 'Küche'");
+        ESP_LOGW(kTag, "Homebox tree has no location named '%s'",
+                 HOMEBOX_LOCATION_MACRO);
         return;
     }
     ESP_LOGI(kTag, "Homebox overview: %d containers under '%s'",
@@ -2012,7 +2014,7 @@ esp_err_t ai_voice_process(AppState &state, uint8_t *pcm, size_t pcm_len,
 
     // 3. Speech-to-text. The service is an OpenAI-compatible
     //    /v1/audio/transcriptions endpoint (multipart form upload).
-    const char *fields[] = {"model=whisper", "language=de"};
+    const char *fields[] = {"model=whisper", "language=" STT_LANGUAGE_MACRO};
     HttpResult stt = {};
     err = http_post_multipart(STT_BASE_URL_MACRO "/audio/transcriptions",
                               STT_API_KEY_MACRO, fields,

@@ -11,7 +11,7 @@ enum class PageId {
     MealPlan,       // Mealie meal plan (day view)
     Recipe,         // Mealie recipe detail (drill-down from MealPlan)
     Homebox,        // Homebox inventory (Küche containers and items)
-    AiVoice,        // Open WebUI voice assistant (not in the Up/Down cycle)
+    AiVoice,        // Voice assistant (PDM mic -> STT -> Ollama; not in the Up/Down cycle)
 };
 
 // A single shopping-list item fetched from Koffan.

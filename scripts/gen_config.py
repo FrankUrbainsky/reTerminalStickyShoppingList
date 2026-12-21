@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Generate main/app/config_generated.h from .env at build time.
+"""Generate main/app/config_generated.h from .env (run after editing .env).
 
 The device has no other input for its secrets, so they are embedded at
-compile time. Edit .env and rebuild to change them.
+compile time. Edit .env, regenerate this header, then rebuild the firmware.
 """
 import pathlib
 import re
@@ -40,15 +40,16 @@ def main():
     # Known keys with sensible fallbacks; unknown keys are included too.
     known = {
         "MEALIE_TOKEN": "",
-        "OPEN_WEBUI_TOKEN": "",
         "KOFFAN_TOKEN": "",
+        "KOFFAN_SECTION_ID": "1",
         "KOFFAN_BASE_URL": "",
         "MEALIE_BASE_URL": "",
-        "OPEN_WEBUI_BASE_URL": "",
         "HOMEBOX_TOKEN": "",
+        "HOMEBOX_LOCATION": "Küche",
         "HOMEBOX_BASE_URL": "",
         "STT_BASE_URL": "",
         "STT_API_KEY": "",
+        "STT_LANGUAGE": "de",
         "OLLAMA_BASE_URL": "",
         "OLLAMA_MODEL": "",
         "WIFI_SSID": "",
