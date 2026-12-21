@@ -50,6 +50,15 @@ esp_err_t update_homebox_items(AppState &state);
 esp_err_t homebox_apply_action(AppState &state, int item_index,
                                bool decrease, bool add_zettel);
 
+// --- AI voice ---
+
+// Runs the AI voice round trip: stops the mic capture, uploads the
+// recording as WAV to the STT service, asks the LLM about the
+// transcription, and fills state.ai_voice (status Ready, or Error with
+// the failure code the page translates into German). Called by the app
+// when the record button is released.
+esp_err_t ai_voice_process(AppState &state);
+
 // Shifts an ISO date "YYYY-MM-DD" in place by delta days. Leaves the string
 // untouched when it does not parse.
 void shift_iso_date(char *date, int delta);

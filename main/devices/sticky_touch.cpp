@@ -123,6 +123,8 @@ const char *event_name(AppEvent event)
         return "EnterDeepSleep";
     case AppEvent::AiVoiceRequest:
         return "AiVoiceRequest";
+    case AppEvent::AiVoiceRecordStop:
+        return "AiVoiceRecordStop";
     }
     return "Unknown";
 }

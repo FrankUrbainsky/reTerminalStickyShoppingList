@@ -47,6 +47,10 @@ def main():
         "OPEN_WEBUI_BASE_URL": "",
         "HOMEBOX_TOKEN": "",
         "HOMEBOX_BASE_URL": "",
+        "STT_BASE_URL": "",
+        "STT_API_KEY": "",
+        "OLLAMA_BASE_URL": "",
+        "OLLAMA_MODEL": "",
         "WIFI_SSID": "",
         "WIFI_PASSWORD": "",
     }

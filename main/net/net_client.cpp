@@ -5,6 +5,7 @@
 #include <cstring>
 
 #include "esp_log.h"
+#include "esp_heap_caps.h"
 #include "esp_http_client.h"
 
 namespace {
@@ -74,13 +75,21 @@ const char *method_name(esp_http_client_method_t method)
     }
 }
 
+constexpr int kDefaultTimeoutMs = 15000;
+// Boundary for the multipart/form-data builder below; long enough to
+// never collide with audio content.
+constexpr char kBoundary[] = "----StickyFormBoundary0e5a7c1d9b4f";
+
 }  // namespace
 
-static esp_err_t do_request(const char *url,
-                     const char *bearer_token,
-                     esp_http_client_method_t method,
-                     const char *post_body,
-                     HttpResult *result)
+static esp_err_t do_request_ex(const char *url,
+                               const char *bearer_token,
+                               esp_http_client_method_t method,
+                               const char *post_body,
+                               int post_len,
+                               const char *content_type,
+                               int timeout_ms,
+                               HttpResult *result)
 {
     if (url == nullptr || result == nullptr) {
         return ESP_ERR_INVALID_ARG;
@@ -94,7 +103,7 @@ static esp_err_t do_request(const char *url,
     config.url = url;
     config.method = method;
     config.buffer_size = 4096;
-    config.timeout_ms = 15000;
+    config.timeout_ms = timeout_ms;
     // esp_http_client_perform() consumes the body internally; without an
     // event handler the data is silently dropped. Collect it here instead.
     config.event_handler = collect_event;
@@ -111,10 +120,11 @@ static esp_err_t do_request(const char *url,
         std::snprintf(auth, sizeof(auth), "Bearer %s", bearer_token);
         esp_http_client_set_header(client, "Authorization", auth);
     }
-    if (post_body != nullptr) {
-        esp_http_client_set_post_field(client, post_body,
-                                        static_cast<int>(strlen(post_body)));
-        esp_http_client_set_header(client, "Content-Type", "application/json");
+    if (post_body != nullptr && post_len > 0) {
+        esp_http_client_set_post_field(client, post_body, post_len);
+        esp_http_client_set_header(
+            client, "Content-Type",
+            content_type != nullptr ? content_type : "application/json");
     }
 
     esp_err_t err = esp_http_client_perform(client);
@@ -151,10 +161,11 @@ static esp_err_t do_request(const char *url,
 }
 
 esp_err_t http_get(const char *url,
-                   const char *bearer_token,
-                   HttpResult *result)
+                    const char *bearer_token,
+                    HttpResult *result)
 {
-    return do_request(url, bearer_token, HTTP_METHOD_GET, nullptr, result);
+    return do_request_ex(url, bearer_token, HTTP_METHOD_GET, nullptr, 0,
+                         nullptr, kDefaultTimeoutMs, result);
 }
 
 esp_err_t http_post(const char *url,
@@ -162,22 +173,129 @@ esp_err_t http_post(const char *url,
                     const char *post_body,
                     HttpResult *result)
 {
-    return do_request(url, bearer_token, HTTP_METHOD_POST, post_body, result);
+    return http_post_timeout(url, bearer_token, post_body,
+                             kDefaultTimeoutMs, result);
 }
 
+esp_err_t http_post_timeout(const char *url,
+                            const char *bearer_token,
+                            const char *post_body,
+                            int timeout_ms,
+                            HttpResult *result)
+{
+    const int len =
+        post_body != nullptr ? static_cast<int>(strlen(post_body)) : 0;
+    return do_request_ex(url, bearer_token, HTTP_METHOD_POST, post_body, len,
+                         nullptr, timeout_ms, result);
+}
+
+esp_err_t http_post_multipart(const char *url,
+                              const char *bearer_token,
+                              const char *const *fields,
+                              std::size_t field_count,
+                              const char *file_field_name,
+                              const char *file_name,
+                              const char *file_content_type,
+                              const void *file_data,
+                              std::size_t file_size,
+                              int timeout_ms,
+                              HttpResult *result)
+{
+    if (url == nullptr || result == nullptr ||
+        (file_data == nullptr && file_size > 0)) {
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    // Assemble the whole body up front: text fields, the optional binary
+    // file part, and the closing boundary. Audio uploads run into the
+    // hundreds of kilobytes, so prefer PSRAM for the buffer.
+    std::size_t cap = file_size + 2048;
+    for (std::size_t i = 0; i < field_count; ++i) {
+        cap += fields[i] != nullptr ? strlen(fields[i]) + 192 : 0;
+    }
+    std::uint8_t *body = static_cast<std::uint8_t *>(
+        heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (body == nullptr) {
+        body = static_cast<std::uint8_t *>(malloc(cap));
+    }
+    if (body == nullptr) {
+        ESP_LOGE(kTag, "no memory for %u-byte multipart body",
+                 (unsigned)cap);
+        return ESP_ERR_NO_MEM;
+    }
+
+    std::size_t len = 0;
+    auto append = [&body, &len, cap](const void *data, std::size_t n) {
+        if (data != nullptr && n > 0 && len + n <= cap) {
+            memcpy(body + len, data, n);
+            len += n;
+        }
+    };
+    auto append_str = [&append](const char *s) {
+        append(s, s != nullptr ? strlen(s) : 0);
+    };
+
+    for (std::size_t i = 0; i < field_count; ++i) {
+        const char *field = fields[i];
+        if (field == nullptr) {
+            continue;
+        }
+        append_str("--");
+        append_str(kBoundary);
+        append_str("\r\n");
+        append_str("Content-Disposition: form-data; name=\"");
+        const char *eq = strchr(field, '=');
+        append(field, eq != nullptr ? static_cast<std::size_t>(eq - field)
+                                    : strlen(field));
+        append_str("\"\r\n\r\n");
+        append_str(eq != nullptr ? eq + 1 : "");
+        append_str("\r\n");
+    }
+    if (file_data != nullptr && file_size > 0) {
+        append_str("--");
+        append_str(kBoundary);
+        append_str("\r\n");
+        append_str("Content-Disposition: form-data; name=\"");
+        append_str(file_field_name);
+        append_str("\"; filename=\"");
+        append_str(file_name);
+        append_str("\"\r\n");
+        append_str("Content-Type: ");
+        append_str(file_content_type);
+        append_str("\r\n\r\n");
+        append(file_data, file_size);
+        append_str("\r\n");
+    }
+    append_str("--");
+    append_str(kBoundary);
+    append_str("--\r\n");
+
+    char content_type[128];
+    std::snprintf(content_type, sizeof(content_type),
+                  "multipart/form-data; boundary=%s", kBoundary);
+
+    const esp_err_t err = do_request_ex(url, bearer_token, HTTP_METHOD_POST,
+                                        reinterpret_cast<const char *>(body),
+                                        static_cast<int>(len), content_type,
+                                        timeout_ms, result);
+    free(body);
+    return err;
+}
 esp_err_t http_patch(const char *url,
                       const char *bearer_token,
                       const char *post_body,
                       HttpResult *result)
 {
-    return do_request(url, bearer_token, HTTP_METHOD_PATCH, post_body, result);
+    return http_post_timeout(url, bearer_token, post_body,
+                             kDefaultTimeoutMs, result);
 }
 
 esp_err_t http_delete(const char *url,
                        const char *bearer_token,
                        HttpResult *result)
 {
-    return do_request(url, bearer_token, HTTP_METHOD_DELETE, nullptr, result);
+    return do_request_ex(url, bearer_token, HTTP_METHOD_DELETE, nullptr, 0,
+                         nullptr, kDefaultTimeoutMs, result);
 }
 
 esp_err_t http_get_json(const char *url,

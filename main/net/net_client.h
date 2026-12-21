@@ -26,6 +26,32 @@ esp_err_t http_post(const char *url,
                     const char *post_body,
                     HttpResult *result);
 
+// POST url with a caller-chosen timeout in milliseconds (the plain
+// http_post() uses a 15 s default). Slow endpoints — e.g. an LLM
+// completion — need a longer budget.
+esp_err_t http_post_timeout(const char *url,
+                            const char *bearer_token,
+                            const char *post_body,
+                            int timeout_ms,
+                            HttpResult *result);
+
+// POST url as multipart/form-data. `fields` holds plain "name=value"
+// text parts; the optional binary file part is described by the file_*
+// arguments (file_data == nullptr sends a form without a file). The
+// request body is assembled in memory (PSRAM preferred) and may hold
+// hundreds of kilobytes, e.g. a recorded audio upload.
+esp_err_t http_post_multipart(const char *url,
+                              const char *bearer_token,
+                              const char *const *fields,
+                              std::size_t field_count,
+                              const char *file_field_name,
+                              const char *file_name,
+                              const char *file_content_type,
+                              const void *file_data,
+                              std::size_t file_size,
+                              int timeout_ms,
+                              HttpResult *result);
+
 // PATCH url with optional Bearer token and optional JSON request body.
 // Returns ESP_OK and fills result. The caller must free result.body with
 // free() when non-null.

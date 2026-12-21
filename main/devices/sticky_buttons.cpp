@@ -30,6 +30,10 @@ void ai_release_callback(void *, void *)
     // Arm future presses, but keep the just-released wake press suppressed,
     // including its delayed SINGLE_CLICK callback.
     s_ai_armed.store(true);
+    // Releasing the OK button ends a press-and-hold-to-talk recording.
+    // PRESS_UP fires for short presses too, but the app ignores the event
+    // unless a capture is actually running, so this is always safe to post.
+    app_event_post(AppEvent::AiVoiceRecordStop);
 }
 
 void button_click_callback(void *button_handle, void *user_data)

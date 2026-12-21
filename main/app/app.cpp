@@ -10,7 +10,9 @@
 #include "page.h"
 #include "recipe_page.h"
 #include "shopping_list_page.h"
+#include "sticky_buzzer.h"
 #include "sticky_display.h"
+#include "sticky_mic.h"
 #include "sticky_touch.h"
 
 namespace {
@@ -43,6 +45,11 @@ const char *page_name(PageId page)
 constexpr uint32_t kIdleTimeoutMs = 10u * 60u * 1000u;
 constexpr uint32_t kIdleTimeoutLongMs = 30u * 60u * 1000u;
 
+// Hard cap on a single AI voice recording. The PDM capture fills a PSRAM
+// buffer of max_ms * 32 bytes (16 kHz, 16-bit mono); 15 s is ~480 KB and
+// bounds both the upload size and the worst-case STT/LLM round trip.
+constexpr uint32_t kAiVoiceMaxRecordMs = 15000;
+
 uint32_t idle_timeout_ms_for(const AppState &state)
 {
     switch (state.current_page) {
@@ -70,6 +77,7 @@ bool is_user_activity(AppEvent event)
     case AppEvent::RecipeNextPage:
     case AppEvent::SwipeBack:
     case AppEvent::AiVoiceRequest:
+    case AppEvent::AiVoiceRecordStop:
         return true;
     case AppEvent::OrientationChanged:
     case AppEvent::ClockMinuteTick:
@@ -243,7 +251,9 @@ void fetch_current_page_data(AppState &state, bool force_refresh = false)
         fetch_homebox_page(state);
         break;
     case PageId::AiVoice:
-        break;  // Voice view is on hold.
+        // The voice view has no page-enter fetch: its content arrives
+        // from the STT + LLM round trip triggered by the record button.
+        break;
     }
     // Match the touch swipe behaviour to the page just fetched: the
     // shopping list scrolls on vertical swipes, the Homebox item view
@@ -595,9 +605,52 @@ esp_err_t handle_app_event(Canvas &canvas,
     case AppEvent::OrientationChanged:
         ESP_LOGI(kTag, "Orientation change requested (not yet supported)");
         return ESP_OK;
-    case AppEvent::AiVoiceRequest:
-        ESP_LOGI(kTag, "AI voice view requested (not yet supported)");
-        return ESP_OK;
+    case AppEvent::AiVoiceRequest: {
+        // OK/power long-press: press-and-hold-to-talk. Begin capturing
+        // while the button is held; releasing posts AiVoiceRecordStop,
+        // which runs the STT + LLM round trip and shows the answer.
+        if (sticky_mic_is_recording()) {
+            return ESP_OK;  // a capture is already running; ignore
+        }
+        const esp_err_t mic_err = sticky_mic_start(kAiVoiceMaxRecordMs);
+        state.ai_voice.transcription[0] = '\0';
+        state.ai_voice.response[0] = '\0';
+        state.ai_voice.error = mic_err;
+        state.ai_voice.status = mic_err == ESP_OK ? AiVoiceStatus::Recording
+                                                  : AiVoiceStatus::Error;
+        state.current_page = PageId::AiVoice;
+        app_event_set_swipe_mode(swipe_mode_for_page(state));
+        app_idle_set_timeout_ms(idle_timeout_ms_for(state));
+        if (mic_err == ESP_OK) {
+            // Audible feedback that the mic is live; the e-ink refresh
+            // that follows is slow enough to otherwise feel unresponsive.
+            sticky_buzzer_beep();
+        } else {
+            ESP_LOGE(kTag, "mic start failed (%s)",
+                     esp_err_to_name(mic_err));
+        }
+        render_current_page(canvas, state);
+        return refresh_current_page(state);
+    }
+    case AppEvent::AiVoiceRecordStop: {
+        // The OK button was released. A short press also emits PRESS_UP
+        // (and thus this event), so gate on the app-level session: only
+        // a held press that actually started a capture leaves the status
+        // at Recording here.
+        if (state.ai_voice.status != AiVoiceStatus::Recording) {
+            return ESP_OK;  // stale RecordStop (short press / no session)
+        }
+        // Paint the processing screen before the blocking round trip so
+        // the user gets feedback while STT + LLM run.
+        state.ai_voice.status = AiVoiceStatus::Processing;
+        render_current_page(canvas, state);
+        refresh_current_page(state);
+        const esp_err_t result = ai_voice_process(state);
+        ESP_LOGI(kTag, "AI voice round trip finished: %s",
+                 esp_err_to_name(result));
+        render_current_page(canvas, state);
+        return refresh_current_page(state);
+    }
     case AppEvent::EnterDeepSleep: {
         // Idle timeout reached (app_idle.cpp): park the peripherals and
         // sleep. The power button is the only wake source; waking is a

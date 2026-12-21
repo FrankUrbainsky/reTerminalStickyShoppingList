@@ -19,7 +19,8 @@ enum class AppEvent {
     OrientationChanged,
     ClockMinuteTick,
     EnterDeepSleep,
-    AiVoiceRequest,     // OK long-press: reserved for the future AI voice view
+    AiVoiceRequest,     // OK long-press: start the AI voice recording
+    AiVoiceRecordStop,  // OK button released: end capture, run the round trip
 };
 
 // How the touch layer should treat swipe gestures on the current page.

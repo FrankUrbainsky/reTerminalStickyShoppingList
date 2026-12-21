@@ -1,5 +1,6 @@
 #pragma once
 
+#include <cstddef>
 #include <cstdint>
 
 #include "esp_err.h"
@@ -117,6 +118,29 @@ struct HomeboxData {
     esp_err_t error = ESP_ERR_INVALID_STATE;
 };
 
+// Lifecycle of the AI voice view: the record button (OK/power long-press)
+// captures audio while held; releasing runs the STT + LLM round trip.
+// The view is not part of the Up/Down page cycle.
+enum class AiVoiceStatus : uint8_t {
+    Idle,        // page never visited in this boot
+    Recording,   // mic capture running (button held)
+    Processing,  // STT + LLM round trip in flight
+    Ready,       // a response is displayed
+    Error,       // last round trip failed
+};
+
+// State of the AI voice view: the transcription of the recording and the
+// LLM's answer, plus the failure of the last round trip if any.
+struct AiVoiceData {
+    static constexpr std::size_t kMaxTranscription = 512;
+    static constexpr std::size_t kMaxResponse = 1024;
+
+    char transcription[kMaxTranscription] = {};
+    char response[kMaxResponse] = {};
+    AiVoiceStatus status = AiVoiceStatus::Idle;
+    esp_err_t error = ESP_OK;
+};
+
 struct AppState {
     PageId current_page = PageId::ShoppingList;
     int meal_plan_day_offset = 0;  // 0 = today, -1 = yesterday, etc.
@@ -127,4 +151,5 @@ struct AppState {
     MealPlanData meal_plan;
     RecipeData recipe;
     HomeboxData homebox;
+    AiVoiceData ai_voice;
 };

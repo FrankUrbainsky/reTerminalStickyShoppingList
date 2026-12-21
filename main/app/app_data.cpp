@@ -6,8 +6,10 @@
 #include <strings.h>
 
 #include "config.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "net_client.h"
+#include "sticky_mic.h"
 
 namespace {
 
@@ -1053,5 +1055,277 @@ esp_err_t homebox_apply_action(AppState &state, int item_index,
                      esp_err_to_name(koffan_err));
         }
     }
+    return ESP_OK;
+}// ---------------------------------------------------------------------------
+// AI voice view
+// ---------------------------------------------------------------------------
+
+namespace {
+
+// Longest capture rejected before any network round trip: whisper
+// hallucinates on near-silence, so very short captures are dropped
+// locally. 16 kHz * 16-bit mono = 32000 bytes per second; half a
+// second is the floor for a meaningful utterance.
+constexpr size_t kMinCaptureBytes = 16000;
+
+// Network budgets: the STT service transcribes quickly, but the LLM
+// completion can take a while — and must never be mistaken for a hung
+// connection by the 15 s default.
+constexpr int kSttTimeoutMs = 30000;
+constexpr int kLlmTimeoutMs = 120000;
+
+// System prompt for the voice view. Short German answers: the e-ink
+// screen is the output channel, and the transcription may contain
+// errors the LLM should silently correct.
+constexpr char kAiSystemPrompt[] =
+    "Du bist der Sprachassistent eines Küchen-Terminals. Der Nutzer "
+    "spricht per Mikrofon; dir wird die Transkription gezeigt, die "
+    "Fehler enthalten kann. Antworte auf Deutsch in höchstens drei "
+    "kurzen Sätzen.";
+
+// Response budget for the screen: the wrapped view fits roughly 20 lines
+// at scale 2; cut longer answers at a UTF-8 character boundary.
+constexpr size_t kResponseScreenBytes = 700;
+
+// Escapes a string for use inside a JSON string value: quotes,
+// backslashes and control characters. Raw UTF-8 passes through (valid
+// JSON). Writes at most out_size-1 characters plus NUL.
+void json_escape_into(const char *src, char *out, size_t out_size)
+{
+    size_t e = 0;
+    for (const char *p = src; *p != '\0' && e + 2 < out_size; ++p) {
+        const unsigned char c = static_cast<unsigned char>(*p);
+        if (c == '"' || c == '\\') {
+            out[e++] = '\\';
+            out[e++] = static_cast<char>(c);
+        } else if (c < 0x20) {
+            switch (c) {
+            case '\n': out[e++] = '\\'; out[e++] = 'n'; break;
+            case '\r': out[e++] = '\\'; out[e++] = 'r'; break;
+            case '\t': out[e++] = '\\'; out[e++] = 't'; break;
+            default:
+                e += static_cast<size_t>(
+                    std::snprintf(out + e, out_size - e, "\\u%04x", c));
+                break;
+            }
+        } else {
+            out[e++] = static_cast<char>(c);
+        }
+    }
+    out[e] = '\0';
+}
+
+// Strips leading and trailing ASCII whitespace in place.
+void trim_ascii_space(char *s)
+{
+    size_t n = strlen(s);
+    size_t start = 0;
+    while (start < n && (s[start] == ' ' || s[start] == '\t' ||
+                         s[start] == '\n' || s[start] == '\r')) {
+        ++start;
+    }
+    while (n > start && (s[n - 1] == ' ' || s[n - 1] == '\t' ||
+                         s[n - 1] == '\n' || s[n - 1] == '\r')) {
+        --n;
+    }
+    if (start > 0) {
+        memmove(s, s + start, n - start);
+    }
+    s[n - start] = '\0';
+}
+
+// Writes a canonical 44-byte RIFF/WAVE header (PCM, mono, 16 kHz,
+// 16-bit) at the front of buf; the PCM samples follow at buf + 44.
+void write_wav_header(uint8_t *buf, size_t pcm_len)
+{
+    auto put_u16 = [](uint8_t *p, uint32_t v) {
+        p[0] = v & 0xFF;
+        p[1] = (v >> 8) & 0xFF;
+    };
+    auto put_u32 = [](uint8_t *p, uint32_t v) {
+        p[0] = v & 0xFF;
+        p[1] = (v >> 8) & 0xFF;
+        p[2] = (v >> 16) & 0xFF;
+        p[3] = (v >> 24) & 0xFF;
+    };
+    memcpy(buf, "RIFF", 4);
+    put_u32(buf + 4, static_cast<uint32_t>(36 + pcm_len));
+    memcpy(buf + 8, "WAVE", 4);
+    memcpy(buf + 12, "fmt ", 4);
+    put_u32(buf + 16, 16);       // fmt chunk size
+    put_u16(buf + 20, 1);        // PCM format
+    put_u16(buf + 22, 1);        // mono
+    put_u32(buf + 24, 16000);    // sample rate
+    put_u32(buf + 28, 32000);    // byte rate
+    put_u16(buf + 32, 2);        // block align
+    put_u16(buf + 34, 16);       // bits per sample
+    memcpy(buf + 36, "data", 4);
+    put_u32(buf + 40, static_cast<uint32_t>(pcm_len));
+}
+
+// Truncates s to at most max_bytes, backing up to a UTF-8 character
+// boundary (never splitting a multi-byte sequence) and appending an
+// ellipsis when something was cut.
+void truncate_utf8(char *s, size_t max_bytes)
+{
+    const size_t len = strlen(s);
+    if (len <= max_bytes) {
+        return;
+    }
+    size_t cut = max_bytes - 3;  // room for the ellipsis
+    while (cut > 0 &&
+           (static_cast<unsigned char>(s[cut]) & 0xC0) == 0x80) {
+        --cut;  // skip UTF-8 continuation bytes
+    }
+    s[cut] = '\0';
+    memcpy(s + cut, "…", 4);  // U+2026 HORIZONTAL ELLIPSIS
+}
+
+// Static buffers for the round trip: the escaped user message and the LLM
+// request body run into kilobytes; keep them out of the task stack.
+char s_ai_user_msg[AiVoiceData::kMaxTranscription * 3 + 64];
+char s_ai_llm_body[AiVoiceData::kMaxTranscription * 3 + 1024];
+char s_ai_stt_text[AiVoiceData::kMaxTranscription];
+char s_ai_llm_content[AiVoiceData::kMaxResponse * 2];
+
+}  // namespace
+
+esp_err_t ai_voice_process(AppState &state)
+{
+    AiVoiceData &ai = state.ai_voice;
+    ai.transcription[0] = '\0';
+    ai.response[0] = '\0';
+    ai.error = ESP_OK;
+
+    // 1. Stop the capture and take ownership of the PCM buffer.
+    uint8_t *pcm = nullptr;
+    size_t pcm_len = 0;
+    esp_err_t err = sticky_mic_stop(&pcm, &pcm_len);
+    if (err != ESP_OK) {
+        ESP_LOGE(kTag, "mic stop failed: %s", esp_err_to_name(err));
+        ai.status = AiVoiceStatus::Error;
+        ai.error = err;
+        return err;
+    }
+
+    if (pcm_len < kMinCaptureBytes) {
+        ESP_LOGW(kTag, "capture too short (%u bytes); dropping it",
+                 static_cast<unsigned>(pcm_len));
+        free(pcm);
+        ai.status = AiVoiceStatus::Error;
+        ai.error = ESP_ERR_INVALID_SIZE;
+        return ai.error;
+    }
+    ESP_LOGI(kTag, "captured %u bytes (%.1f s of audio)",
+             static_cast<unsigned>(pcm_len),
+             static_cast<double>(pcm_len) / 32000.0);
+
+    // 2. Wrap the PCM in a WAV header for the STT upload.
+    const size_t wav_len = 44 + pcm_len;
+    uint8_t *wav = static_cast<uint8_t *>(
+        heap_caps_malloc(wav_len, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+    if (wav == nullptr) {
+        wav = static_cast<uint8_t *>(malloc(wav_len));
+    }
+    if (wav == nullptr) {
+        free(pcm);
+        ai.status = AiVoiceStatus::Error;
+        ai.error = ESP_ERR_NO_MEM;
+        return ai.error;
+    }
+    write_wav_header(wav, pcm_len);
+    memcpy(wav + 44, pcm, pcm_len);
+    free(pcm);
+
+    // 3. Speech-to-text. The service is an OpenAI-compatible
+    //    /v1/audio/transcriptions endpoint (multipart form upload).
+    const char *fields[] = {"model=whisper", "language=de"};
+    HttpResult stt = {};
+    err = http_post_multipart(STT_BASE_URL_MACRO "/audio/transcriptions",
+                              STT_API_KEY_MACRO, fields,
+                              sizeof(fields) / sizeof(fields[0]),
+                              "file", "audio.wav", "audio/wav",
+                              wav, wav_len, kSttTimeoutMs, &stt);
+    free(wav);
+    if (err != ESP_OK) {
+        ESP_LOGE(kTag, "STT upload failed: %s", esp_err_to_name(err));
+        if (stt.body != nullptr) free(stt.body);
+        ai.status = AiVoiceStatus::Error;
+        ai.error = err;
+        return err;
+    }
+
+    s_ai_stt_text[0] = '\0';
+    const bool have_text =
+        stt.body != nullptr &&
+        extract_string_field(reinterpret_cast<const char *>(stt.body),
+                             reinterpret_cast<const char *>(stt.body) +
+                                 stt.size,
+                             "text", s_ai_stt_text,
+                             sizeof(s_ai_stt_text));
+    free(stt.body);
+    if (!have_text) {
+        ESP_LOGE(kTag, "STT response carried no text field");
+        ai.status = AiVoiceStatus::Error;
+        ai.error = ESP_ERR_INVALID_RESPONSE;
+        return ai.error;
+    }
+    trim_ascii_space(s_ai_stt_text);
+    strncpy(ai.transcription, s_ai_stt_text,
+            AiVoiceData::kMaxTranscription - 1);
+    ESP_LOGI(kTag, "transcribed: %s", ai.transcription);
+
+    if (ai.transcription[0] == '\0') {
+        // Whisper answered with empty text: nothing intelligible heard.
+        ai.status = AiVoiceStatus::Error;
+        ai.error = ESP_ERR_INVALID_RESPONSE;
+        return ai.error;
+    }
+
+    // 4. LLM completion. The model tag must match the one already
+    //    resident on the server so Ollama reuses it instead of loading a
+    //    second copy (see References/Ollama API in the vault).
+    json_escape_into(ai.transcription, s_ai_user_msg,
+                     sizeof(s_ai_user_msg));
+    std::snprintf(s_ai_llm_body, sizeof(s_ai_llm_body),
+                  "{\"model\":\"%s\",\"stream\":false,"
+                  "\"messages\":[{\"role\":\"system\",\"content\":\"%s\"},"
+                  "{\"role\":\"user\",\"content\":\"%s\"}]}",
+                  OLLAMA_MODEL_MACRO, kAiSystemPrompt, s_ai_user_msg);
+
+    HttpResult llm = {};
+    err = http_post_timeout(OLLAMA_BASE_URL_MACRO "/api/chat",
+                            /*bearer_token=*/nullptr, s_ai_llm_body,
+                            kLlmTimeoutMs, &llm);
+    if (err != ESP_OK) {
+        ESP_LOGE(kTag, "LLM request failed: %s", esp_err_to_name(err));
+        if (llm.body != nullptr) free(llm.body);
+        ai.status = AiVoiceStatus::Error;
+        ai.error = err;
+        return err;
+    }
+
+    // 5. Pull the assistant message out of the /api/chat response.
+    s_ai_llm_content[0] = '\0';
+    const bool have_content =
+        llm.body != nullptr &&
+        extract_string_field(reinterpret_cast<const char *>(llm.body),
+                             reinterpret_cast<const char *>(llm.body) +
+                                 llm.size,
+                             "content", s_ai_llm_content,
+                             sizeof(s_ai_llm_content));
+    free(llm.body);
+    if (!have_content || s_ai_llm_content[0] == '\0') {
+        ESP_LOGE(kTag, "LLM response carried no message content");
+        ai.status = AiVoiceStatus::Error;
+        ai.error = ESP_ERR_INVALID_RESPONSE;
+        return ai.error;
+    }
+
+    strncpy(ai.response, s_ai_llm_content, AiVoiceData::kMaxResponse - 1);
+    truncate_utf8(ai.response, kResponseScreenBytes);
+    ai.status = AiVoiceStatus::Ready;
+    ESP_LOGI(kTag, "AI response ready (%u bytes)",
+             static_cast<unsigned>(strlen(ai.response)));
     return ESP_OK;
 }
