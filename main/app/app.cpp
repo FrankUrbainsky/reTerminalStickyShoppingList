@@ -1,10 +1,17 @@
 #include "app.h"
 
+#include <atomic>
+#include <new>
+
 #include "app_data.h"
 #include "app_idle.h"
 #include "board.h"
 #include "canvas.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
+#include "freertos/idf_additions.h"
+#include "freertos/task.h"
 #include "homebox_page.h"
 #include "meal_plan_page.h"
 #include "page.h"
@@ -49,6 +56,106 @@ constexpr uint32_t kIdleTimeoutLongMs = 30u * 60u * 1000u;
 // buffer of max_ms * 32 bytes (16 kHz, 16-bit mono); 15 s is ~480 KB and
 // bounds both the upload size and the worst-case STT/LLM round trip.
 constexpr uint32_t kAiVoiceMaxRecordMs = 15000;
+
+// --- AI voice round-trip worker machinery ---
+//
+// The STT + LLM round trip runs on a worker task instead of the main task,
+// so the main task stays responsive to the event queue and can cancel the
+// round trip when the user presses a button — or after kAiWaitTimeoutMs.
+// Cancellation sets s_ai_cancel; the worker polls it between pipeline
+// stages (see ai_voice_process) and unwinds without touching the UI state:
+// the main task has already restored the pre-session view by then.
+//
+// s_ai_active_gen identifies the newest session. A worker whose generation
+// no longer matches has been superseded (the user started a new recording
+// while an older round trip was still in flight) and aborts the same way,
+// so a late completion can never be mistaken for the current session's.
+std::atomic<bool> s_ai_cancel{false};
+std::atomic<uint32_t> s_ai_active_gen{0};
+std::atomic<uint32_t> s_ai_done_gen{0};
+std::atomic<esp_err_t> s_ai_result{ESP_OK};
+
+// Outer budget for the round trip: any user input cancels sooner, and the
+// worker's own HTTP timeouts (STT 30 s + LLM 120 s) are only a backstop.
+constexpr uint32_t kAiWaitTimeoutMs = 120000;
+
+// Abort poll handed to ai_voice_process as its callback context: true when
+// this session was cancelled or superseded by a newer one.
+bool ai_abort_requested(void *ctx)
+{
+    const uint32_t my_gen =
+        static_cast<uint32_t>(reinterpret_cast<uintptr_t>(ctx));
+    return s_ai_cancel.load(std::memory_order_relaxed) ||
+           s_ai_active_gen.load(std::memory_order_relaxed) != my_gen;
+}
+
+struct AiWorkerJob {
+    AppState *state;
+    uint8_t *pcm;
+    size_t pcm_len;
+    uint32_t gen;
+};
+
+// ESP-IDF counts xTaskCreate stack sizes in bytes; the worker runs the same
+// pipeline the main task used to (HTTP + JSON building), so give it the same
+// stack size as the main task (CONFIG_ESP_MAIN_TASK_STACK_SIZE=32768). A
+// 16 KB stack overflowed during the tool-call phase of a real round trip.
+// The stack must live in PSRAM: plain xTaskCreate() allocates it from internal
+// RAM via pvPortMalloc(), which fails (ESP_ERR_NO_MEM) once the internal heap
+// is fragmented by WiFi/display/audio activity mid round trip.
+constexpr uint32_t kAiWorkerStackBytes = 32768;
+
+void ai_worker_task(void *arg)
+{
+    AiWorkerJob *job = static_cast<AiWorkerJob *>(arg);
+    const uint32_t my_gen = job->gen;
+    const esp_err_t result = ai_voice_process(
+        *job->state, job->pcm, job->pcm_len, ai_abort_requested,
+        reinterpret_cast<void *>(static_cast<uintptr_t>(my_gen)));
+    delete job;
+    // Publish the outcome before the completion marker: the main task's
+    // acquire load of s_ai_done_gen then also sees s_ai_result.
+    s_ai_result.store(result, std::memory_order_release);
+    s_ai_done_gen.store(my_gen, std::memory_order_release);
+    // The stack was allocated with caps (PSRAM): it must be released via
+    // vTaskDeleteWithCaps(), a plain vTaskDelete() would leak it.
+    vTaskDeleteWithCaps(NULL);
+}
+
+// Spawns the worker and waits for its outcome. Returns the worker's result
+// (ESP_OK or its error code); sets *cancelled when user input or the
+// timeout ends the wait first. Any queued event except the minute tick
+// cancels — the worker then aborts at its next stage poll (a stage already
+// inside a blocking HTTP call runs to completion first, bounded by that
+// call's own timeout).
+esp_err_t wait_for_ai_round_trip(uint32_t my_gen, bool *cancelled)
+{
+    *cancelled = false;
+    const int64_t deadline_us =
+        esp_timer_get_time() + static_cast<int64_t>(kAiWaitTimeoutMs) * 1000;
+    while (true) {
+        if (s_ai_done_gen.load(std::memory_order_acquire) == my_gen) {
+            return s_ai_result.load(std::memory_order_acquire);
+        }
+        AppEvent event;
+        if (app_event_wait(event, pdMS_TO_TICKS(50))) {
+            if (event == AppEvent::ClockMinuteTick) {
+                continue;  // the minute timer must keep running
+            }
+            // Any other input cancels the round trip. Navigation events
+            // clear their pending latch so later presses are not swallowed.
+            app_event_complete(event);
+            s_ai_cancel.store(true, std::memory_order_relaxed);
+            *cancelled = true;
+            return ESP_ERR_INVALID_STATE;
+        }
+        if (esp_timer_get_time() >= deadline_us) {
+            s_ai_cancel.store(true, std::memory_order_relaxed);
+            *cancelled = true;
+            return ESP_ERR_INVALID_STATE;
+        }
+    }
+}
 
 uint32_t idle_timeout_ms_for(const AppState &state)
 {
@@ -670,6 +777,12 @@ esp_err_t handle_app_event(Canvas &canvas,
         if (sticky_mic_is_recording()) {
             return ESP_OK;  // a capture is already running; ignore
         }
+        // Remember where a session that ends without an answer (a too
+        // short capture, a cancelled or timed-out round trip) returns to.
+        state.ai_voice.return_page = state.current_page;
+        // Beep BEFORE the mic starts: the beep is blocking (~60 ms) and
+        // would otherwise be picked up by the capture itself.
+        sticky_buzzer_beep();
         const esp_err_t mic_err = sticky_mic_start(kAiVoiceMaxRecordMs);
         state.ai_voice.transcription[0] = '\0';
         state.ai_voice.response[0] = '\0';
@@ -679,11 +792,7 @@ esp_err_t handle_app_event(Canvas &canvas,
         state.current_page = PageId::AiVoice;
         app_event_set_swipe_mode(swipe_mode_for_page(state));
         app_idle_set_timeout_ms(idle_timeout_ms_for(state));
-        if (mic_err == ESP_OK) {
-            // Audible feedback that the mic is live; the e-ink refresh
-            // that follows is slow enough to otherwise feel unresponsive.
-            sticky_buzzer_beep();
-        } else {
+        if (mic_err != ESP_OK) {
             ESP_LOGE(kTag, "mic start failed (%s)",
                      esp_err_to_name(mic_err));
         }
@@ -698,14 +807,76 @@ esp_err_t handle_app_event(Canvas &canvas,
         if (state.ai_voice.status != AiVoiceStatus::Recording) {
             return ESP_OK;  // stale RecordStop (short press / no session)
         }
-        // Paint the processing screen before the blocking round trip so
-        // the user gets feedback while STT + LLM run.
+        // 1. Stop the capture synchronously and take ownership of the PCM.
+        uint8_t *pcm = nullptr;
+        size_t pcm_len = 0;
+        const esp_err_t stop_err = sticky_mic_stop(&pcm, &pcm_len);
+        if (stop_err != ESP_OK) {
+            ESP_LOGE(kTag, "mic stop failed (%s)", esp_err_to_name(stop_err));
+            state.ai_voice.status = AiVoiceStatus::Error;
+            state.ai_voice.error = stop_err;
+            render_current_page(canvas, state);
+            return refresh_current_page(state);
+        }
+        // 2. Sub-second captures are dropped silently: whisper hallucinates
+        //    on near-silence, and a stray tap should just restore the
+        //    previous view — no error screen.
+        if (pcm_len < kAiVoiceMinCaptureBytes) {
+            ESP_LOGW(kTag, "capture too short (%u bytes); dropping it",
+                     static_cast<unsigned>(pcm_len));
+            free(pcm);
+            state.ai_voice.status = AiVoiceStatus::Idle;
+            state.ai_voice.error = ESP_OK;
+            state.current_page = state.ai_voice.return_page;
+            app_idle_set_timeout_ms(idle_timeout_ms_for(state));
+            app_event_set_swipe_mode(swipe_mode_for_page(state));
+            render_current_page(canvas, state);
+            return refresh_current_page(state);
+        }
+        ESP_LOGI(kTag, "captured %u bytes (%.1f s of audio)",
+                 static_cast<unsigned>(pcm_len),
+                 static_cast<double>(pcm_len) / 32000.0);
+        // 3. Full-screen thinker processing view (icon alone, see
+        //    ai_voice_page.cpp) while the round trip runs.
         state.ai_voice.status = AiVoiceStatus::Processing;
         render_current_page(canvas, state);
         refresh_current_page(state);
-        const esp_err_t result = ai_voice_process(state);
-        ESP_LOGI(kTag, "AI voice round trip finished: %s",
-                 esp_err_to_name(result));
+        // 4. Run the round trip on a worker task; the main task waits here
+        //    but stays cancelable by any button press or the 2-minute
+        //    budget (see wait_for_ai_round_trip).
+        const uint32_t my_gen = ++s_ai_active_gen;
+        s_ai_cancel.store(false, std::memory_order_relaxed);
+        AiWorkerJob *job = new (std::nothrow)
+            AiWorkerJob{&state, pcm, pcm_len, my_gen};
+        esp_err_t result;
+        bool cancelled = false;
+        if (job == nullptr) {
+            ESP_LOGE(kTag, "no memory for the AI worker job");
+            free(pcm);
+            result = ESP_ERR_NO_MEM;
+        } else {
+            ESP_LOGI(kTag,
+                     "AI worker create: internal free=%u (min=%u), PSRAM free=%u",
+                     static_cast<unsigned>(heap_caps_get_free_size(
+                         MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+                     static_cast<unsigned>(heap_caps_get_minimum_free_size(
+                         MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT)),
+                     static_cast<unsigned>(heap_caps_get_free_size(
+                         MALLOC_CAP_SPIRAM)));
+            const BaseType_t created = xTaskCreateWithCaps(
+                ai_worker_task, "ai_voice", kAiWorkerStackBytes, job, 5,
+                nullptr, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (created != pdPASS) {
+                ESP_LOGE(kTag, "AI worker task creation failed");
+                delete job;
+                free(pcm);
+                result = ESP_ERR_NO_MEM;
+            } else {
+                result = wait_for_ai_round_trip(my_gen, &cancelled);
+            }
+        }
+        ESP_LOGI(kTag, "AI voice round trip finished: %s (cancelled=%d)",
+                 esp_err_to_name(result), static_cast<int>(cancelled));
         if (result == ESP_OK && state.current_page != PageId::AiVoice) {
             // An executed voice action navigated to a data page: fill it
             // like a normal page entry would. The shopping list needs a
@@ -722,6 +893,16 @@ esp_err_t handle_app_event(Canvas &canvas,
             // Audible confirmation that the answer is on screen (the
             // press beep already announced the live mic).
             sticky_buzzer_beep();
+        } else if (cancelled) {
+            // User input or the timeout ended the wait: restore the
+            // pre-session view silently — no error screen. The worker
+            // aborts at its next stage poll; its late result is ignored
+            // by the generation check of any future session.
+            state.ai_voice.status = AiVoiceStatus::Idle;
+            state.ai_voice.error = ESP_OK;
+            state.current_page = state.ai_voice.return_page;
+            app_idle_set_timeout_ms(idle_timeout_ms_for(state));
+            app_event_set_swipe_mode(swipe_mode_for_page(state));
         }
         render_current_page(canvas, state);
         return refresh_current_page(state);

@@ -52,6 +52,21 @@ esp_err_t homebox_apply_action(AppState &state, int item_index,
 
 // --- AI voice ---
 
+// Shortest capture that is processed at all: whisper hallucinates on
+// near-silence, so sub-second captures are dropped locally. The mic runs at
+// 16 kHz * 16-bit mono = 32000 bytes per second, so one full second is the
+// floor. The app layer enforces this synchronously on release (a dropped
+// capture restores the previous view silently — no error screen).
+constexpr size_t kAiVoiceMinCaptureBytes = 32000;
+
+// Abort poll for the AI voice round trip. The implementation calls it
+// between pipeline stages; when it returns true the session has been
+// cancelled or superseded by a newer one, and the implementation must
+// unwind: free everything it owns (including the caller's PCM buffer),
+// return ESP_ERR_INVALID_STATE and leave the UI state untouched — the app
+// layer has already restored the previous view on the main task.
+typedef bool (*AiAbortCallback)(void *ctx);
+
 // The Koffan side of a voice-driven add: if a completed row of the
 // shopping list matches the name (case-insensitive; substring containment
 // only when the shorter name is at least 4 characters), uncheck that row
@@ -59,16 +74,19 @@ esp_err_t homebox_apply_action(AppState &state, int item_index,
 // when the list changed. Navigation is up to the caller.
 bool ai_commit_list_add(AppState &state, const char *name, int quantity);
 
-// Runs the AI voice round trip: stops the mic capture, uploads the
-// recording as WAV to the STT service, asks the LLM about the
-// transcription, and fills state.ai_voice (status Ready, or Error with
-// the failure code the page translates into German). Called by the app
-// when the record button is released.
+// Runs the AI voice round trip: uploads `pcm` (16 kHz 16-bit mono, owned
+// by this function on every path — it is freed even on abort) as WAV to
+// the STT service, asks the LLM about the transcription, and fills
+// state.ai_voice (status Ready, or Error with the failure code the page
+// translates into German). The mic capture is stopped by the caller
+// before this runs; the abort callback lets a cancelled session unwind
+// between stages without touching the navigation state.
 //
 // The LLM may embed bounded action objects in its answer (see the action
 // vocabulary in app_data.cpp); executed actions can set state.current_page
 // to a data page (shopping list / inventory) as a side effect.
-esp_err_t ai_voice_process(AppState &state);
+esp_err_t ai_voice_process(AppState &state, uint8_t *pcm, size_t pcm_len,
+                           AiAbortCallback abort_cb, void *abort_ctx);
 
 // Drops the rolling conversation history so the next recording starts a
 // fresh conversation. Called before deep sleep: the buffer is RAM-resident

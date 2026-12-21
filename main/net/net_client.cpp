@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <strings.h>
 
 #include "esp_log.h"
 #include "esp_heap_caps.h"
@@ -16,12 +17,25 @@ struct BodyCtx {
     std::uint8_t *body = nullptr;
     std::size_t len = 0;
     std::size_t cap = 0;
+    char date[40] = {};  // captured "Date" response header, "" if absent
 };
 
 esp_err_t collect_event(esp_http_client_event_t *evt)
 {
     auto *ctx = static_cast<BodyCtx *>(evt->user_data);
     switch (evt->event_id) {
+    case HTTP_EVENT_ON_HEADER: {
+        // The device has no clock of its own; the meal-plan layer anchors
+        // "today" on this header. Keys arrive as the server sent them
+        // (Mealie lower-cases), so compare case-insensitively.
+        if (ctx != nullptr && evt->header_key != nullptr &&
+            evt->header_value != nullptr &&
+            strncasecmp(evt->header_key, "Date", 4) == 0) {
+            std::snprintf(ctx->date, sizeof(ctx->date), "%s",
+                          evt->header_value);
+        }
+        break;
+    }
     case HTTP_EVENT_ON_DATA: {
         if (ctx == nullptr || evt->data == nullptr || evt->data_len <= 0) {
             break;
@@ -132,6 +146,8 @@ static esp_err_t do_request_ex(const char *url,
     ESP_LOGI(kTag, "%s %s -> %s (status=%d, body=%u bytes)",
              method_name(method), url, esp_err_to_name(err), status,
              (unsigned)ctx.len);
+    std::snprintf(result->date_header, sizeof(result->date_header), "%s",
+                  ctx.date);
 
     if (err == ESP_OK) {
         result->status = status;
@@ -303,6 +319,17 @@ esp_err_t http_get_json(const char *url,
                         char *out,
                         std::size_t out_size)
 {
+    return http_get_json_with_date(url, bearer_token, out, out_size,
+                                   nullptr, 0);
+}
+
+esp_err_t http_get_json_with_date(const char *url,
+                                   const char *bearer_token,
+                                   char *out,
+                                   std::size_t out_size,
+                                   char *date_out,
+                                   std::size_t date_out_size)
+{
     HttpResult result = {};
     const esp_err_t err = http_get(url, bearer_token, &result);
     if (err != ESP_OK || result.body == nullptr) {
@@ -310,6 +337,9 @@ esp_err_t http_get_json(const char *url,
     }
 
     std::snprintf(out, out_size, "%s", reinterpret_cast<const char *>(result.body));
+    if (date_out != nullptr && date_out_size > 0) {
+        std::snprintf(date_out, date_out_size, "%s", result.date_header);
+    }
     free(result.body);
     return ESP_OK;
 }

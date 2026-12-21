@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <cmath>
+#include <mutex>
 #include <strings.h>
 
 #include "freertos/FreeRTOS.h"
@@ -16,11 +17,17 @@
 #include "esp_log.h"
 #include "homebox_page.h"
 #include "net_client.h"
-#include "sticky_mic.h"
 
 namespace {
 
 constexpr char kTag[] = "app_data";
+
+// Serializes concurrent AI round trips: the STT/LLM request buffers and the
+// conversation history below are file-static, so two worker tasks must never
+// run the pipeline at the same time. A worker blocked on this mutex polls the
+// abort callback before and after taking it (see ai_voice_process), so a
+// cancelled or superseded session never queues behind a live one for long.
+std::mutex s_ai_mutex;
 
 // ---------------------------------------------------------------------------
 // Minimal JSON helpers (the payloads are flat enough for string scanning).
@@ -279,6 +286,96 @@ static const char *weekday_full_name(long days)
         idx += 7;
     }
     return kNames[idx];
+}
+
+// --- Server-date anchoring -------------------------------------------------
+// The device has no clock of its own: "today" is whatever the Mealie server
+// says. When today carries no meal plan, /today answers with a bare [] and no
+// entry brings a date along — the Date response header (IMF-fixdate, sent by
+// every HTTP/1.1 server) is the remaining anchor. It is parsed to epoch
+// seconds, converted to the German local date and shown as the shown day.
+
+// "Mon, 21 Dec 2026 19:22:18 GMT" -> UTC epoch seconds. False when the
+// header is missing or malformed; the zone token is assumed GMT, as servers
+// send it for HTTP dates.
+static bool parse_http_date_epoch(const char *header, long &epoch_out)
+{
+    if (header == nullptr || header[0] == '\0') {
+        return false;
+    }
+    static const char *kMonths[] = {"Jan", "Feb", "Mar", "Apr", "May", "Jun",
+                                    "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"};
+    int day = 0;
+    int year = 0;
+    int hh = 0;
+    int mm = 0;
+    int ss = 0;
+    char month[4] = {};
+    // The weekday name runs up to the first comma; the fixed-order fields
+    // follow it.
+    if (std::sscanf(header, "%*[^,], %d %3s %d %d:%d:%d", &day, month, &year,
+                    &hh, &mm, &ss) != 6) {
+        return false;
+    }
+    int month_num = 0;
+    for (int i = 0; i < 12; ++i) {
+        if (strncasecmp(month, kMonths[i], 3) == 0) {
+            month_num = i + 1;
+            break;
+        }
+    }
+    if (month_num == 0 || day < 1 || day > 31 || year < 1970 || year > 9999 ||
+        hh > 23 || mm > 59 || ss > 60) {
+        return false;
+    }
+    epoch_out = days_from_civil(year, month_num, day) * 86400L +
+                static_cast<long>(hh) * 3600L + static_cast<long>(mm) * 60L +
+                ss;
+    return true;
+}
+
+// Epoch day of the last Sunday of a month. Sunday is index 6 in
+// weekday_full_name's Monday=0 scheme, i.e. (days+3)%7 == 6.
+static long last_sunday_epoch_day(int year, int month)
+{
+    static const int kDays[] = {31, 28, 31, 30, 31, 30,
+                                31, 31, 30, 31, 30, 31};
+    const bool leap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0);
+    const int last = kDays[month - 1] + ((month == 2 && leap) ? 1 : 0);
+    const long last_dow = (days_from_civil(year, month, last) + 3) % 7;
+    const long back = (last_dow - 6 + 7) % 7;
+    return days_from_civil(year, month, last - static_cast<int>(back));
+}
+
+// German local offset in hours for a UTC epoch: 1 (CET) or 2 (CEST). EU
+// summer time runs from 01:00 UTC on the last Sunday of March to 01:00 UTC
+// on the last Sunday of October — fixed rules, no tz database needed.
+static int german_offset_hours(long epoch_utc)
+{
+    int y = 0;
+    int m = 0;
+    int d = 0;
+    const long day = epoch_utc / 86400L;  // these epochs are >= 1970
+    civil_from_days(day, y, m, d);
+    const int hour = static_cast<int>((epoch_utc % 86400L) / 3600L);
+    const long dst_start = last_sunday_epoch_day(y, 3);
+    const long dst_end = last_sunday_epoch_day(y, 10);
+    const bool in_dst = (day > dst_start || (day == dst_start && hour >= 1)) &&
+                        (day < dst_end || (day == dst_end && hour < 1));
+    return in_dst ? 2 : 1;
+}
+
+// UTC epoch -> "YYYY-MM-DD" of the German local date.
+static void epoch_to_local_iso_date(long epoch_utc, char *out,
+                                     std::size_t out_size)
+{
+    int y = 0;
+    int m = 0;
+    int d = 0;
+    const long local_epoch =
+        epoch_utc + static_cast<long>(german_offset_hours(epoch_utc)) * 3600L;
+    civil_from_days(local_epoch / 86400L, y, m, d);
+    std::snprintf(out, out_size, "%04d-%02d-%02d", y, m, d);
 }
 
 }  // namespace
@@ -691,9 +788,11 @@ void update_meal_plan(AppState &state, bool force_refresh)
     // 2. Cold start: the device has no clock of its own, so ask the server
     //    which day "today" is before a window can be built around it.
     if (state.meal_plan.date[0] == '\0') {
-        const esp_err_t err = http_get_json(
+        char date_header[40] = {};
+        const esp_err_t err = http_get_json_with_date(
             MEALIE_BASE_URL_MACRO "/api/households/mealplans/today",
-            MEALIE_TOKEN_MACRO, s_meal_body, sizeof(s_meal_body));
+            MEALIE_TOKEN_MACRO, s_meal_body, sizeof(s_meal_body), date_header,
+            sizeof(date_header));
         if (err != ESP_OK) {
             state.meal_plan.valid = false;
             state.meal_plan.error = err;
@@ -704,16 +803,29 @@ void update_meal_plan(AppState &state, bool force_refresh)
         }
         int total_pages = 1;
         cache_parse_meal_body(s_meal_body, total_pages);
-        if (s_day_cache_count == 0) {
-            // Nothing planned today: no anchor date, nothing to show.
-            state.meal_plan.valid = true;
-            state.meal_plan.error = ESP_OK;
-            state.meal_plan.entry_count = 0;
-            ESP_LOGI(kTag, "Meal plan: no entries today");
-            return;
+        if (s_day_cache_count > 0) {
+            std::snprintf(state.meal_plan.date, sizeof(state.meal_plan.date), "%s",
+                          s_day_cache[0].date);
+        } else {
+            // Nothing planned today: /today carries no date anchor of its
+            // own. Fall back to the server's Date response header, converted
+            // to the German local date, so the date line renders and the day
+            // arrows navigate instead of dead-ending on an empty string.
+            long epoch = 0;
+            if (!parse_http_date_epoch(date_header, epoch)) {
+                state.meal_plan.valid = true;
+                state.meal_plan.error = ESP_OK;
+                state.meal_plan.entry_count = 0;
+                ESP_LOGW(kTag,
+                         "Meal plan: no entries today and no usable Date header");
+                return;
+            }
+            epoch_to_local_iso_date(epoch, state.meal_plan.date,
+                                    sizeof(state.meal_plan.date));
+            ESP_LOGI(kTag,
+                     "Meal plan: no entries today; anchored on server date %s",
+                     state.meal_plan.date);
         }
-        std::snprintf(state.meal_plan.date, sizeof(state.meal_plan.date), "%s",
-                      s_day_cache[0].date);
     }
 
     // 3. Cache miss: fetch the window around the shown day so neighbouring
@@ -1068,12 +1180,6 @@ esp_err_t homebox_apply_action(AppState &state, int item_index,
 // ---------------------------------------------------------------------------
 
 namespace {
-
-// Longest capture rejected before any network round trip: whisper
-// hallucinates on near-silence, so very short captures are dropped
-// locally. 16 kHz * 16-bit mono = 32000 bytes per second; half a
-// second is the floor for a meaningful utterance.
-constexpr size_t kMinCaptureBytes = 16000;
 
 // Temporary debug (2026-12-21): dump every captured WAV over serial as
 // base64 so the audio can be pulled off the device and analysed — the
@@ -1851,32 +1957,36 @@ void ai_voice_history_clear()
     }
 }
 
-esp_err_t ai_voice_process(AppState &state)
+esp_err_t ai_voice_process(AppState &state, uint8_t *pcm, size_t pcm_len,
+                           AiAbortCallback abort_cb, void *abort_ctx)
 {
     AiVoiceData &ai = state.ai_voice;
     ai.transcription[0] = '\0';
     ai.response[0] = '\0';
     ai.error = ESP_OK;
 
-    // 1. Stop the capture and take ownership of the PCM buffer.
-    uint8_t *pcm = nullptr;
-    size_t pcm_len = 0;
-    esp_err_t err = sticky_mic_stop(&pcm, &pcm_len);
-    if (err != ESP_OK) {
-        ESP_LOGE(kTag, "mic stop failed: %s", esp_err_to_name(err));
-        ai.status = AiVoiceStatus::Error;
-        ai.error = err;
-        return err;
+    // The caller stops the mic capture and transfers ownership of the PCM
+    // buffer here; this function frees it exactly once, on every path
+    // including aborts. The abort poll reports a cancelled or superseded
+    // session: unwind without touching the UI state — the app layer has
+    // already restored the previous view on the main task.
+    const auto aborted = [abort_cb, abort_ctx]() {
+        return abort_cb != nullptr && abort_cb(abort_ctx);
+    };
+    if (aborted()) {
+        free(pcm);
+        return ESP_ERR_INVALID_STATE;
     }
 
-    if (pcm_len < kMinCaptureBytes) {
-        ESP_LOGW(kTag, "capture too short (%u bytes); dropping it",
-                 static_cast<unsigned>(pcm_len));
+    // 1. Serialize concurrent round trips (shared static buffers + history).
+    //    A cancelled session must not queue behind a live one: poll the
+    //    abort before taking the mutex and again after acquiring it.
+    std::lock_guard<std::mutex> serial(s_ai_mutex);
+    if (aborted()) {
         free(pcm);
-        ai.status = AiVoiceStatus::Error;
-        ai.error = ESP_ERR_INVALID_SIZE;
-        return ai.error;
+        return ESP_ERR_INVALID_STATE;
     }
+    esp_err_t err = ESP_OK;
     ESP_LOGI(kTag, "captured %u bytes (%.1f s of audio)",
              static_cast<unsigned>(pcm_len),
              static_cast<double>(pcm_len) / 32000.0);
@@ -1943,6 +2053,12 @@ esp_err_t ai_voice_process(AppState &state)
         ai.status = AiVoiceStatus::Error;
         ai.error = ESP_ERR_INVALID_RESPONSE;
         return ai.error;
+    }
+
+    // Cancelled while the transcription was in flight: drop the request
+    // before the (potentially minutes-long) LLM call even starts.
+    if (aborted()) {
+        return ESP_ERR_INVALID_STATE;
     }
 
     // 4. LLM completion. Send [system, ...history, user] so follow-up
@@ -2022,6 +2138,11 @@ esp_err_t ai_voice_process(AppState &state)
     //    notices the change once this function returns. When an action was
     //    requested but nothing navigated (search miss, API failure), the
     //    raw JSON would be an ugly screen answer — swap in a German note.
+    //    A cancelled session stops here: navigating away from the restored
+    //    view would fight the app layer's cancel handling.
+    if (aborted()) {
+        return ESP_ERR_INVALID_STATE;
+    }
     const AiActionOutcome actions =
         ai_execute_actions(state, s_ai_llm_content);
     if (actions.any_action && !actions.navigated) {

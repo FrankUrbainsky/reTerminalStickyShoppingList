@@ -157,6 +157,11 @@ struct AiVoiceData {
     char response[kMaxResponse] = {};
     AiVoiceStatus status = AiVoiceStatus::Idle;
     esp_err_t error = ESP_OK;
+    // Page to return to when a voice session ends without showing an answer
+    // (a too-short capture, a cancelled or timed-out round trip). Set by the
+    // app layer when a recording session begins; never shown as a page of its
+    // own — the AiVoice view only appears while a session is live.
+    PageId return_page = PageId::ShoppingList;
 };
 
 struct AppState {
