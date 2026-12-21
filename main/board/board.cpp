@@ -1,5 +1,6 @@
 #include "board.h"
 
+#include "battery.h"
 #include "driver/gpio.h"
 #include "esp_log.h"
 #include "esp_sleep.h"
@@ -117,7 +118,13 @@ esp_err_t board_enter_deep_sleep()
     if (result != ESP_OK) {
         return result;
     }
-    ESP_LOGI(kTag, "Entering deep sleep; wake: power button (GPIO %d)",
+    // Wake once per day on our own to check the BQ27220 state of charge;
+    // main.cpp distinguishes the timer wake (battery check, back to sleep)
+    // from the EXT1 power-button wake (normal boot).
+    if (esp_sleep_enable_timer_wakeup(kBatteryCheckIntervalUs) != ESP_OK) {
+        ESP_LOGW(kTag, "timer wake setup failed; no daily battery check");
+    }
+    ESP_LOGI(kTag, "Entering deep sleep; wake: power button (GPIO %d) + 24h timer",
              PIN_POWER_BTN);
     esp_deep_sleep_start();
     return ESP_ERR_INVALID_STATE;  // unreachable on success

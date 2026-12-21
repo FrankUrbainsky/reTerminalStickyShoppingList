@@ -1,3 +1,4 @@
+- Low-battery warning — **implemented and device-verified 2026-12-21.** The BQ27220 gauge on the sensor I2C1 bus (address 0x55; SOC register 0x2C, little-endian word) is checked once per 24 h via a timer wake armed before every deep sleep (`board.cpp`). A timer-only wake cause (no EXT1 bit) takes a minimal boot path in `main.cpp`: no WiFi, no UI event loop — read the SOC and, when it is below 20 %, paint a huge hollow battery icon (plain rects, no asset) onto the panel, which holds it across deep sleep, then immediately re-sleep. Verified on device: wake cause 0x10 → gauge read → empty-battery icon on the sleeping panel → re-sleep.
 # Backlog
 
 ## Features (parked)
